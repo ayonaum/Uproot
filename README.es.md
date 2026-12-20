@@ -25,11 +25,11 @@ Hacerlo a mano supone varias búsquedas, leer rutas, decidir qué carpeta `terra
 - **Dos modos de búsqueda.** Busca un programa y todo lo que dejó, o busca cualquier archivo o carpeta por nombre.
 - **Más que nombres de archivo.** Uproot sigue identificadores de paquete, recibos del instalador, agentes y demonios de inicio, enlaces simbólicos de la línea de comandos, procesos en ejecución, imágenes de instalación montadas, programas de Windows en botellas de CrossOver/Wine y la base de datos de plugins de FL Studio.
 - **Búsqueda por fabricante.** Añade el desarrollador o editor y Uproot también encuentra las carpetas con el nombre de la empresa y lo que hay dentro.
-- **Preselección prudente.** Solo se marcan los elementos de los que Uproot está seguro. Todo lo dudoso queda sin marcar y con una explicación.
+- **Preselección prudente.** Solo se marcan los elementos de los que Uproot está seguro. Todo lo dudoso queda sin marcar y con una explicación. Las carpetas estándar de macOS y los datos de las apps integradas nunca se ofrecen, se formule como se formule la búsqueda; una carpeta directamente en `/Library` o `~/Library` solo se marca si la confirma un recibo del instalador o el identificador del programa, y lo encontrado solo por un identificador que no nombra el programa (`com.microsoft.VSCode` para «Visual Studio Code») se muestra sin marcar.
 - **Una sola petición de contraseña.** Todo lo que necesita permisos de administrador se reúne en un único script y se ejecuta una vez.
-- **Papelera por defecto.** Los elementos van a la Papelera, o se pueden borrar definitivamente si lo eliges.
+- **Papelera por defecto.** Los elementos van a la Papelera, o se pueden borrar definitivamente si lo eliges. Cada arranque empieza con la Papelera.
 - **Verificación después de eliminar.** Uproot vuelve a buscar e indica qué queda.
-- **Diario de eliminaciones.** Cada operación queda registrada, y lo que está en la Papelera se puede devolver desde el diario, salvo lo movido con permisos de administrador, que hay que restaurar a mano desde la Papelera.
+- **Diario de eliminaciones.** Cada operación queda registrada, y lo que está en la Papelera se puede devolver desde el diario, salvo lo movido con permisos de administrador, que hay que restaurar a mano desde la Papelera. Antes de devolver algo, Uproot comprueba que la Papelera aún guarda el mismo archivo que puso allí y que el lugar original no es una carpeta protegida.
 - **Sin acceso a la red.** La aplicación no se conecta a ningún sitio; todo ocurre en tu Mac.
 
 ## Requisitos
@@ -40,7 +40,7 @@ Hacerlo a mano supone varias búsquedas, leer rutas, decidir qué carpeta `terra
 
 ## Instalación
 
-1. Descarga el último `.dmg` desde la página de [Releases](../../releases).
+1. Descarga el último `.dmg` desde la página de [Releases](../../releases), junto con su suma de comprobación `Uproot-<versión>.dmg.sha256`. En la carpeta con ambos archivos, `shasum -a 256 -c Uproot-<versión>.dmg.sha256` debe mostrar `OK`; cualquier otra cosa significa que la imagen no es la que se publicó.
 2. Abre la imagen y arrastra **Uproot** a la carpeta **Aplicaciones**.
 3. La aplicación no está notarizada por Apple, así que el primer inicio hay que aprobarlo a mano:
    - **macOS 15 o posterior:** abre Uproot desde Aplicaciones, pulsa **Hecho** en el aviso y ve a **Ajustes del Sistema → Privacidad y seguridad**; baja hasta la línea de Uproot y pulsa **Abrir de todos modos**.
@@ -130,7 +130,7 @@ flowchart LR
 4. **Recibos.** Los recibos de `pkgutil` que coinciden con el producto se listan, y se añaden los archivos instalados por esos paquetes aunque sus propios nombres no digan nada.
 5. **Elementos relacionados.** Servicios de inicio, enlaces de la línea de comandos, imágenes montadas, procesos, programas de CrossOver/Wine y entradas de la base de datos de FL Studio.
 6. **Puntuación y agrupación.** El veredicto depende de dos cosas: cuánto coincide el nombre y dónde está el elemento. Una coincidencia fuerte en un lugar de instalación se considera fiable. La misma coincidencia en lo profundo de los archivos de otro programa se muestra, pero sin marcar. Nunca se preselecciona nada de tus documentos personales.
-7. **Eliminación.** Todo lo que puede hacer el usuario actual se hace directamente. El resto se reúne en un único script de shell y se ejecuta con permisos de administrador, así que la contraseña se pide una sola vez. Primero se detienen los procesos, luego se expulsan los volúmenes, los archivos van a la Papelera o se borran y los recibos se olvidan. Los servicios se descargan con `launchctl bootout`; tras eliminar un Audio Unit se reinicia `AudioComponentRegistrar`.
+7. **Eliminación.** Todo lo que puede hacer el usuario actual se hace directamente. El resto se reúne en un único script de shell y se ejecuta con permisos de administrador, así que la contraseña se pide una sola vez. Primero se detienen los procesos, luego se expulsan los volúmenes, los archivos van a la Papelera o se borran y los recibos se olvidan. Los servicios se descargan con `launchctl bootout` una vez eliminado su plist, y un agente cuyo plist sigue en su sitio se vuelve a cargar; tras eliminar un Audio Unit se reinicia `AudioComponentRegistrar`. Root trabaja solo dentro de la carpeta que Uproot comprobó y se niega si esa carpeta se sustituyó mientras la petición de contraseña estaba abierta; nada de lo que mueve a la Papelera cambia de propietario. La petición de contraseña la muestra `osascript`, con el texto de Uproot.
 8. **Verificación.** Uproot vuelve a buscar e indica qué queda. Si algo reaparece, el programa o plugin sigue en ejecución, a menudo cargado en un DAW. Ciérralo y repite.
 
 Las reglas de coincidencia están en [`RelevanceScorer.swift`](Packages/UprootCore/Sources/UprootCore/Classify/RelevanceScorer.swift), y la disposición estándar de carpetas de macOS en [`Placement.swift`](Packages/UprootCore/Sources/UprootCore/Classify/Placement.swift).
@@ -140,12 +140,13 @@ Las reglas de coincidencia están en [`RelevanceScorer.swift`](Packages/UprootCo
 `Tools/make-fixture.sh` crea un pequeño «Mac falso» en una carpeta, con los escenarios para los que se escribió esta aplicación. En este modo Uproot nunca sale de la carpeta ni toca registros reales del sistema.
 
 ```sh
-Tools/make-fixture.sh /tmp/uproot-playground
-open /Applications/Uproot.app --args --fixture /tmp/uproot-playground \
+FX="$(mktemp -d)/fx"
+Tools/make-fixture.sh "$FX"
+open /Applications/Uproot.app --args --fixture "$FX" \
     --name Terrain --name "Terrain FX" --vendor "Waves Crate" --scan
 ```
 
-La carpeta debe indicarse con la ruta completa y debe contener `Users/tester`. Con un valor vacío, `/` o una errata en la ruta, la aplicación no arranca en lugar de trabajar en silencio sobre el disco real.
+La carpeta debe indicarse con la ruta completa y debe haberla creado `Tools/make-fixture.sh`: el script deja en ella la marca `.uproot-fixture`, y `Users` y `Users/tester` deben ser carpetas reales, no enlaces. Con un valor vacío, `/`, una carpeta sin la marca o una errata en la ruta, la aplicación no arranca en lugar de trabajar en silencio sobre el disco real. Los discos de prueba de versiones anteriores no tienen la marca: vuelve a crearlos.
 
 ## Línea de comandos
 
@@ -170,18 +171,19 @@ La aplicación también acepta argumentos de inicio:
 | `--vendor <text>` | Nombre de empresa; se puede repetir |
 | `--files` | Buscar archivos por nombre en lugar de un programa |
 | `--scan` | Empezar a buscar de inmediato |
-| `--fixture <path>` | Tratar `<path>` como raíz del disco y `<path>/Users/tester` como carpeta personal |
+| `--fixture <path>` | Tratar `<path>` como raíz del disco y `<path>/Users/tester` como carpeta personal; `<path>` debe llevar la marca `.uproot-fixture` de `Tools/make-fixture.sh` |
 | `--show <what>` | Abrir `confirm`, `history`, `options` o `doubtful` al estar listo |
 | `--filter <text>` | Abrir la lista ya filtrada |
 | `--window <WxH>` | Abrir la ventana con este tamaño, en puntos |
-| `--remove` | Solo con `--fixture`: eliminar lo preseleccionado sin preguntar |
+| `--remove` | Solo con `--fixture` y `--scan`: una vez, eliminar lo preseleccionado por la primera búsqueda sin preguntar |
+| `-removalMode permanent` | Empezar este arranque con **Eliminar definitivamente**; sin él cada arranque empieza con la Papelera |
 
 ## Compilar desde el código fuente
 
 Necesitas Xcode 26 o posterior.
 
 ```sh
-Tools/build.sh             # compila dist/Uproot.app y firma con un certificado si existe
+Tools/build.sh             # compila dist/Uproot.app y firma con un certificado si existe; se detiene si la firma falla
 Tools/build.sh --adhoc     # solo firma local ad-hoc
 cd Packages/UprootCore && swift test
 ```
@@ -189,7 +191,8 @@ cd Packages/UprootCore && swift test
 Para entregar la aplicación a otro Mac, crea una imagen de disco:
 
 ```sh
-Tools/make-dmg.sh          # dist/Uproot-<versión>.dmg: la app, un acceso a Aplicaciones y notas de instalación
+Tools/make-dmg.sh          # dist/Uproot-<versión>.dmg: la app, un acceso a Aplicaciones y notas de instalación,
+                           # y dist/Uproot-<versión>.dmg.sha256 para publicar junto a ella
 ```
 
 La aplicación se compila con **Hardened Runtime**, y `Tools/build.sh` comprueba que la compilación final lo tenga. Sin él, cualquier programa podría cargar su propio código en Uproot y aprovechar su acceso total al disco.
@@ -214,12 +217,13 @@ Tools/                      compilación, imagen de disco, icono, disco de prueb
 
 ## Limitaciones conocidas
 
-- La ejecución del script de administrador como root tras la petición de contraseña no se ha verificado en un sistema real. La petición funciona y el script está cubierto por pruebas sin elevación.
+- La ejecución del script de administrador como root tras una petición de contraseña real no se ha verificado en un sistema real. El camino del script hasta root (`osascript`, un archivo comprobado por su SHA-256) y el propio script están probados sin elevación.
+- La petición de contraseña nombra a `osascript`, el programa que pide los permisos a macOS; el texto que contiene es de Uproot.
+- Las entradas del diario escritas por versiones anteriores no se pueden devolver desde la app: les falta el registro de qué archivo está en la Papelera. Usa **Devolver** en el Finder.
 - Los elementos enviados a la Papelera con permisos de administrador solo se pueden devolver a mano desde la Papelera.
 - Los elementos de inicio añadidos en **Ajustes del Sistema → General → Ítems de inicio** no se muestran: macOS no los expone sin root.
 - Los nombres cortos (hasta cuatro letras) solo coinciden con palabras completas, para que «SEB» no encuentre «Sebastian». Los dígitos y guiones dentro de ese nombre se consideran parte de él: «Pro-Q» encuentra «FabFilter Pro-Q 3» y «C1» encuentra «C1 comp».
 - Una palabra genérica en lugar de un nombre («Helper», «Agent», «Preferences») coincidirá con archivos de muchos programas y algunos se marcarán. Lee la lista antes de eliminar y añade el fabricante a la búsqueda.
-- La petición de contraseña desde una compilación con Hardened Runtime no se ha verificado en un sistema real. El mecanismo (`do shell script` en un proceso protegido) está probado sin elevación.
 - La interfaz está actualmente solo en ruso.
 
 ## Preguntas frecuentes

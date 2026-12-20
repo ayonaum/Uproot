@@ -33,7 +33,14 @@ enum RelevanceScorer {
         if let vendor = input.vendor { reasons.append(.vendorName(term: vendor.term.text)) }
         if input.underVendor { reasons.append(.insideVendorFolder) }
 
-        let relevance = relevance(for: input)
+        var relevance = relevance(for: input)
+        // macOS keeps folders of its own directly in /Library and ~/Library under plain names, and
+        // the table of standard folders cannot be complete: without a package or an identifier
+        // vouching for it, "Ruby" there is shown, not ticked, or a program called Ruby would take
+        // the system's Ruby with it.
+        if input.placement.needsCorroboration && !input.corroborated {
+            relevance = min(relevance, .medium)
+        }
         if let bundle = input.foreignBundle {
             reasons.append(.insideOtherBundle(name: bundle))
         } else if input.fileSearch {

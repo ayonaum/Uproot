@@ -27,3 +27,7 @@ cp Tools/install-notes.txt "$STAGING/Как установить.txt"
 rm -f "$IMAGE"
 hdiutil create -quiet -volname "Uproot" -srcfolder "$STAGING" -fs HFS+ -format UDZO -imagekey zlib-level=9 "$IMAGE"
 echo "built $IMAGE ($(du -h "$IMAGE" | cut -f1 | tr -d ' '))"
+
+# Keep only the file name so the checksum also works after both files are moved.
+(cd dist && shasum -a 256 "${IMAGE##*/}") > "$IMAGE.sha256"
+cat "$IMAGE.sha256"

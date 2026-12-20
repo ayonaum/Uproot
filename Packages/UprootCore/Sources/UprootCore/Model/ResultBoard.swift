@@ -62,10 +62,12 @@ public struct ResultBoard: Sendable {
     public private(set) var checked: Set<String> = []
 
     public init(items: [FoundItem] = []) {
-        self.items = items
+        // A later duplicate must neither add a row nor check the first item on its behalf.
+        var seen = Set<String>()
+        self.items = items.filter { seen.insert($0.id).inserted }
         rebuildIndex()
         // Start with what the scan is sure about.
-        for item in items where item.relevance == .high && !hasCheckedAncestor(item.id) {
+        for item in self.items where item.relevance == .high && !hasCheckedAncestor(item.id) {
             setChecked(item.id, true)
         }
     }

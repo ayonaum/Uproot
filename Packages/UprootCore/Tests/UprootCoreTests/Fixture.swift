@@ -85,10 +85,26 @@ final class Fixture {
         process.waitUntilExit()
     }
 
+    /// Scans the fixture. `appleSignature` stands in for the code-signature check, since no app
+    /// of a fixture carries Apple's signature; by default the real check runs and finds none.
     func scan(_ products: [String], vendors: [String] = [], excludes: [String] = [],
-              options: ScanOptions = .init(), target: SearchTarget = .program) async -> ScanResult {
-        await Scanner(environment: environment)
+              options: ScanOptions = .init(), target: SearchTarget = .program,
+              appleSignature: AppleSignatureCheck? = nil) async -> ScanResult {
+        await Scanner(environment: environment, appleSignature: appleSignature ?? CodeSignature.isApplesOwnApp)
             .scan(SearchQuery(target: target, products: products, vendors: vendors, excludes: excludes, options: options))
+    }
+
+    /// A signature check that vouches for the apps at `paths` only, as Apple's own.
+    func signedByApple(_ paths: String...) -> AppleSignatureCheck {
+        let signed = Set(paths)
+        return { path, _ in signed.contains(path) }
+    }
+
+    /// Writes an installer receipt like `receipt(_:payload:)` with another install prefix.
+    func receipt(_ packageID: String, prefix: String, payload paths: [String]) throws {
+        try receipt(packageID, payload: paths)
+        try plist(sys("/private/var/db/receipts/\(packageID).plist"),
+                  ["PackageIdentifier": packageID, "PackageVersion": "1.0", "InstallPrefixPath": prefix])
     }
 }
 

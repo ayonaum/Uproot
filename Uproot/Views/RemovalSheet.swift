@@ -193,10 +193,14 @@ private struct Summary: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(headline(done: done.count, problems: problems.count))
                         .font(.system(size: 17, weight: .semibold))
-                    Text(detail(report))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let report, report.bytesRemoved > 0 {
+                        let size = Texts.size(report.bytesRemoved)
+                        Text(session.mode == .trash ? "\(size) освободится, когда вы очистите Корзину." : "Освобождено \(size).")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    JournalLine(id: session.id)
                 }
             }
 
@@ -251,13 +255,31 @@ private struct Summary: View {
         let verb = session.mode == .trash ? "В Корзине" : "Удалено"
         return problems == 0 ? "\(verb): \(Texts.objects(done))" : "\(verb): \(Texts.objects(done)), не удалось: \(problems)"
     }
+}
 
-    private func detail(_ report: RemovalReport?) -> String {
-        guard let report, report.bytesRemoved > 0 else { return "Операция записана в журнал." }
-        let size = Texts.size(report.bytesRemoved)
-        return session.mode == .trash
-            ? "\(size) освободится, когда вы очистите Корзину. Операция записана в журнал."
-            : "Освобождено \(size). Операция записана в журнал."
+/// A failed write can be retried from either the summary or the in-memory journal.
+struct JournalLine: View {
+    @Environment(AppModel.self) private var model
+    let id: UUID
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if model.savingEntries.contains(id) {
+                ProgressView().controlSize(.small)
+                Text("Записываю операцию в журнал…")
+            } else if model.unsavedEntries.contains(id) {
+                Label("Не удалось записать операцию в журнал. Запись хранится в памяти до выхода из Uproot.",
+                      systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Повторить запись") { model.saveEntry(id) }
+                    .fixedSize()
+                    .disabled(model.isRestoring)
+            } else {
+                Text("Операция записана в журнал.")
+            }
+        }
+        .font(.system(size: 12.5))
+        .foregroundStyle(.secondary)
     }
 }
 

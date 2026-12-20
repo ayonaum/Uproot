@@ -12,6 +12,8 @@ struct WalkDirectory: Sendable {
     var foreignBundle: String?
     /// The volume the walk started on; directories on other volumes are not entered.
     var device: dev_t = 0
+    /// Only roots have no parent entry. A child on a network volume can have an inode of zero.
+    var expectedInode: ino_t?
 }
 
 enum EntryType: Sendable {
@@ -120,22 +122,51 @@ final class ParallelWalker: @unchecked Sendable {
         }
     }
 
-    private func read(_ directory: WalkDirectory, scratch: inout [UInt8], discovered: inout [WalkDirectory]) -> Int {
-        guard let handle = opendir(directory.path) else {
+    /// A root such as /tmp may be a link. A child seen as a directory must still be a directory.
+    private func openDirectory(_ directory: WalkDirectory) -> UnsafeMutablePointer<DIR>? {
+        if directory.expectedInode == nil {
+            if let handle = opendir(directory.path) { return handle }
             let code = errno
             if code != ENOENT && code != ENOTDIR { onUnreadable(directory.path, code) }
-            return 0
+            return nil
         }
+
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            let code = errno
+            if code != ENOENT { onUnreadable(directory.path, code) }
+            return nil
+        }
+        guard let handle = fdopendir(descriptor) else {
+            let code = errno
+            close(descriptor)
+            onUnreadable(directory.path, code)
+            return nil
+        }
+        return handle
+    }
+
+    private func read(_ directory: WalkDirectory, scratch: inout [UInt8], discovered: inout [WalkDirectory]) -> Int {
+        guard let handle = openDirectory(directory) else { return 0 }
         defer { closedir(handle) }
 
         var directory = directory
         var info = stat()
-        if fstat(dirfd(handle), &info) == 0 {
-            if directory.device == 0 {
-                directory.device = info.st_dev
-            } else if directory.device != info.st_dev {
-                return 0
-            }
+        guard fstat(dirfd(handle), &info) == 0 else {
+            onUnreadable(directory.path, errno)
+            return 0
+        }
+        // Another volume is never entered, and its mount point says nothing about a swap: the
+        // mounted root has a file number of its own. So the volume is compared first.
+        if directory.device == 0 {
+            directory.device = info.st_dev
+        } else if directory.device != info.st_dev {
+            return 0
+        }
+        // A rename can put a different real directory at the same path after readdir.
+        if let expected = directory.expectedInode, expected != 0, info.st_ino != 0, expected != info.st_ino {
+            onUnreadable(directory.path, ESTALE)
+            return 0
         }
 
         var count = 0
@@ -174,6 +205,7 @@ final class ParallelWalker: @unchecked Sendable {
             }
             if var next {
                 next.device = directory.device
+                next.expectedInode = entry.pointee.d_ino
                 discovered.append(next)
             }
         }

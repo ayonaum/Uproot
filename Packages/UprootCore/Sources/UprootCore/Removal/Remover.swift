@@ -26,79 +26,114 @@ public struct Remover: Sendable {
         // Stop what is running first, so nothing rewrites its files while they are being removed.
         let ordered = items.sorted { Self.order($0.kind) < Self.order($1.kind) }
         var outcomes: [String: RemovalOutcome] = [:]
+        /// Daemon plists: these go before the processes are stopped, and unloading a daemon stops its own.
+        var serviceSteps: [PrivilegedScript.Step] = []
         var steps: [PrivilegedScript.Step] = []
         var keyed: [Int: FoundItem] = [:]
         var removedAudioUnit = false
         let placement = PlacementResolver(environment: environment)
+        let realPlacement = PlacementResolver(environment: environment.resolvingLinks)
 
-        func record(_ item: FoundItem, _ status: RemovalOutcome.Status, admin: Bool = false) {
+        func record(_ item: FoundItem, _ status: RemovalOutcome.Status, admin: Bool = false, stamp: TrashStamp? = nil) {
             outcomes[item.id] = RemovalOutcome(id: item.id, name: item.name, path: item.path, kind: item.kind,
-                                               status: status, usedAdmin: admin, size: item.size)
+                                               status: status, usedAdmin: admin, size: item.size, trashStamp: stamp)
         }
-        func postpone(_ item: FoundItem, _ make: (Int) -> PrivilegedScript.Step) {
+        func postpone(_ item: FoundItem, beforeProcesses: Bool = false, _ make: (Int) -> PrivilegedScript.Step) {
             let key = keyed.count
             keyed[key] = item
-            steps.append(make(key))
+            if beforeProcesses { serviceSteps.append(make(key)) } else { steps.append(make(key)) }
+        }
+
+        // Everything on disk is pinned down and looked through before anything changes.
+        var preparations: [String: Preparation] = [:]
+        for item in ordered where item.isOnDisk {
+            preparations[item.id] = prepare(item, placement: placement, realPlacement: realPlacement)
+        }
+        // The user's own launch agents are unloaded before the processes are stopped: stopped while
+        // still loaded, a job that keeps its program alive would only start it again. An agent whose
+        // plist then stays is loaded again below, so nothing is left half removed.
+        var unloadedAgents: [(id: String, plist: String)] = []
+        if !isFixture {
+            for item in ordered {
+                guard case .launchJob(let label, false) = item.detail, case .ready(let target, _)? = preparations[item.id],
+                      Shell.run("/bin/launchctl", ["bootout", "gui/\(environment.uid)/\(label)"])?.succeeded == true
+                else { continue }
+                unloadedAgents.append((item.id, target.path))
+            }
         }
 
         for (index, item) in ordered.enumerated() {
             progress?(RemovalProgress(phase: .removing, completed: index, total: ordered.count, currentName: item.name))
             switch item.kind {
             case .process:
-                guard case .process(let pid, _) = item.detail else { continue }
-                // The scan may be minutes old and process numbers are reused: stop the process
-                // only while it is still the program that was found.
-                guard Processes.executablePath(of: pid) == item.path else {
-                    record(item, .alreadyGone)
+                guard case .process(let pid, _, let started) = item.detail else { continue }
+                // A fixture has no processes of its own: whatever runs belongs to the real machine.
+                guard !isFixture else {
+                    record(item, .failed(.protectedLocation))
                     continue
                 }
-                switch Self.terminate(pid) {
+                switch Self.terminate(pid, path: item.path, started: started) {
                 case .stopped: record(item, .terminated)
-                case .notPermitted: postpone(item) { .stopProcess(key: $0, pid: pid) }
+                case .gone: record(item, .alreadyGone)
+                case .survived: record(item, .failed(.stillRunning))
+                case .notPermitted:
+                    guard let started else {
+                        record(item, .failed(.accessDenied))
+                        continue
+                    }
+                    postpone(item) { .stopProcess(key: $0, pid: pid, started: PrivilegedScript.startStamp(started)) }
                 }
 
             case .volume:
-                record(item, isFixture ? Self.discardFixtureFiles([item.path], as: .ejected) : Self.eject(item.path))
+                record(item, isFixture ? discardFixtureFiles([item.path], as: .ejected) : Self.eject(item.path))
 
             case .receipt:
                 guard case .receipt(let packageID, _, _) = item.detail else { continue }
                 if isFixture {
                     // A fixture's receipts are plain files; the real package database is never touched.
                     let bom = (item.path as NSString).deletingPathExtension + ".bom"
-                    record(item, Self.discardFixtureFiles([item.path, bom], as: .forgotten))
+                    record(item, discardFixtureFiles([item.path, bom], as: .forgotten))
                 } else {
                     postpone(item) { .forgetReceipt(key: $0, packageID: packageID) }
                 }
 
             case .file, .folder, .bundle, .symlink:
-                // Whatever the list says, the folders macOS is built on stay where they are, and
-                // so does everything outside the machine this remover was given and everything
-                // the system itself has marked as not to be removed.
-                guard !placement.isProtected(item.path), !Self.isGuardedBySystem(item.path) else {
-                    record(item, .failed(.protectedLocation))
+                guard case .ready(let target, let survey) = preparations[item.id] else {
+                    if case .settled(let status) = preparations[item.id] { record(item, status) }
                     continue
                 }
-                if case .launchJob(let label, let isSystemDomain) = item.detail, !isFixture {
-                    if isSystemDomain {
-                        steps.append(.bootout(label: label))
-                    } else {
-                        Shell.run("/bin/launchctl", ["bootout", "gui/\(environment.uid)/\(label)"])
+                let isAudioUnit = target.name.hasSuffix(".component")
+                // A daemon's plist always goes through root, so that the daemon is unloaded in the
+                // same step and only once its plist is really gone.
+                var service: String?
+                if case .launchJob(let label, true) = item.detail, !isFixture { service = label }
+                if service == nil {
+                    switch Self.removeDirectly(target, survey: survey, mode: mode, uid: environment.uid) {
+                    case .done(let status, let stamp):
+                        record(item, status, stamp: stamp)
+                        if isAudioUnit { removedAudioUnit = true }
+                        continue
+                    case .failed(let failure):
+                        record(item, .failed(failure))
+                        continue
+                    case .needsAdmin:
+                        break
                     }
                 }
-                switch Self.removeDirectly(item.path, mode: mode, uid: environment.uid) {
-                case .done(let status):
-                    record(item, status)
-                    if item.path.hasSuffix(".component") { removedAudioUnit = true }
-                case .failed(let failure):
-                    record(item, .failed(failure))
-                case .needsAdmin:
-                    if item.path.hasSuffix(".component") { removedAudioUnit = true }
-                    switch mode {
-                    case .permanent:
-                        postpone(item) { .delete(key: $0, path: item.path) }
-                    case .trash:
-                        let trash = Self.trashFolder(for: item.path, home: environment.home)
-                        postpone(item) { .trash(key: $0, path: item.path, trashFolder: trash) }
+                if isAudioUnit { removedAudioUnit = true }
+                switch mode {
+                case .permanent:
+                    postpone(item, beforeProcesses: service != nil) {
+                        .delete(key: $0, parent: target.parent, name: target.name, service: service)
+                    }
+                case .trash:
+                    switch trashFolder(for: target) {
+                    case .success(let trash):
+                        postpone(item, beforeProcesses: service != nil) {
+                            .trash(key: $0, parent: target.parent, name: target.name, trashFolder: trash, service: service)
+                        }
+                    case .failure(let problem):
+                        record(item, .failed(.message(problem.text)))
                     }
                 }
             }
@@ -108,7 +143,7 @@ public struct Remover: Sendable {
             if removedAudioUnit && !isFixture { steps.append(.refreshAudioUnits) }
             progress?(RemovalProgress(phase: .waitingForAdministrator, completed: ordered.count - keyed.count,
                                       total: ordered.count, currentName: ""))
-            let results = await runPrivileged(steps)
+            let results = await runPrivileged(serviceSteps + steps)
             for (key, item) in keyed {
                 switch results {
                 case .cancelled:
@@ -118,13 +153,21 @@ public struct Remover: Sendable {
                 case .failed(let message):
                     record(item, .failed(.message(message)), admin: true)
                 case .completed(let byKey):
-                    record(item, Self.status(for: item, result: byKey[key], mode: mode), admin: true)
+                    let status = Self.status(for: item, result: byKey[key], mode: mode)
+                    var stamp: TrashStamp?
+                    if case .trashed(let location?) = status { stamp = TrashStamp(path: location) }
+                    record(item, status, admin: true, stamp: stamp)
                 }
             }
         }
         if removedAudioUnit && !isFixture {
             // The user's own registrar; launchd starts a fresh one that rescans the plug-in folders.
             Shell.run("/usr/bin/killall", ["-9", "AudioComponentRegistrar"])
+        }
+        for agent in unloadedAgents where !(outcomes[agent.id]?.succeeded ?? false) {
+            if Presence(path: agent.plist) == .present {
+                Shell.run("/bin/launchctl", ["bootstrap", "gui/\(environment.uid)", agent.plist])
+            }
         }
 
         // A program still loaded elsewhere, such as a plug-in inside a running host, may write
@@ -138,7 +181,7 @@ public struct Remover: Sendable {
         }
         if !removedFromDisk.isEmpty {
             try? await Task.sleep(for: settleDelay)
-            for outcome in removedFromDisk where Self.exists(outcome.path) {
+            for outcome in removedFromDisk where Presence(path: outcome.path) == .present {
                 outcomes[outcome.id]?.status = .reappeared
             }
         }
@@ -146,24 +189,66 @@ public struct Remover: Sendable {
         return RemovalReport(mode: mode, date: Date(), outcomes: ordered.compactMap { outcomes[$0.id] })
     }
 
+    // MARK: Preparation
+
+    private enum Preparation {
+        case ready(RemovalTarget, TreeSurvey)
+        /// Decided before anything was touched.
+        case settled(RemovalOutcome.Status)
+    }
+
+    /// Whatever the list says, the folders macOS is built on stay where they are, however their
+    /// path is written or reached, and so does everything outside the machine this remover was
+    /// given and everything the system itself has marked as not to be removed, at any depth.
+    private func prepare(_ item: FoundItem, placement: PlacementResolver, realPlacement: PlacementResolver) -> Preparation {
+        switch RemovalTarget.resolve(item.path, placement: placement, realPlacement: realPlacement) {
+        case .refused:
+            return .settled(.failed(.protectedLocation))
+        case .absent:
+            return .settled(.alreadyGone)
+        case .unreadable(let code):
+            return .settled(.failed(.message(String(cString: strerror(code)))))
+        case .found(let target):
+            if Presence(path: target.path) == .absent { return .settled(.alreadyGone) }
+            let survey = TreeSurvey.of(target.path, uid: environment.uid)
+            if survey.hasSystemLock { return .settled(.failed(.protectedLocation)) }
+            return .ready(target, survey)
+        }
+    }
+
     // MARK: Direct removal
 
     private enum DirectResult {
-        case done(RemovalOutcome.Status)
+        case done(RemovalOutcome.Status, TrashStamp?)
         case needsAdmin
         case failed(RemovalFailure)
     }
 
-    private static func removeDirectly(_ path: String, mode: RemovalMode, uid: uid_t) -> DirectResult {
-        guard exists(path) else { return .done(.alreadyGone) }
-        var attempt = attemptRemoval(path, mode: mode)
-        if case .needsAdmin = attempt, isOwned(path, by: uid) {
-            // Locked or write-protected files of the user's own can be opened up without a password.
-            Shell.run("/usr/bin/chflags", ["-R", "nouchg", path], timeout: 900)
-            Shell.run("/bin/chmod", ["-R", "u+rwX", path], timeout: 900)
-            attempt = attemptRemoval(path, mode: mode)
+    private static func removeDirectly(_ target: RemovalTarget, survey: TreeSurvey, mode: RemovalMode,
+                                       uid: uid_t) -> DirectResult {
+        let attempt = attemptRemoval(target.path, mode: mode)
+        guard case .needsAdmin = attempt else { return attempt }
+        // The user's own locks and read-only modes may be lifted without a password, but only when
+        // everything in the item is theirs: otherwise the removal would still fail on what is not,
+        // and the tree would be left opened up for nothing. Their own folder around it may be
+        // opened too, so that no root ever works in a folder the user controls.
+        guard survey.ownedByUser, survey.complete, let parent = ParentAccess.open(target.parent, uid: uid) else {
+            return .needsAdmin
         }
-        return attempt
+        defer { parent.close() }
+        let unlocking = Unlocking.open(target.path, wholeTree: mode == .permanent)
+        // A folder the user had closed even to themselves is open now, and what it holds was not
+        // seen before: a file of root's or a system lock in there would leave the deletion half done.
+        if mode == .permanent, survey.hasClosedFolders {
+            let inside = TreeSurvey.of(target.path, uid: uid)
+            if inside.hasSystemLock || !inside.ownedByUser || !inside.complete || inside.hasClosedFolders {
+                unlocking.restore()
+                return inside.hasSystemLock ? .failed(.protectedLocation) : .needsAdmin
+            }
+        }
+        let retry = attemptRemoval(target.path, mode: mode)
+        if case .done = retry {} else { unlocking.restore() }
+        return retry
     }
 
     private static func attemptRemoval(_ path: String, mode: RemovalMode) -> DirectResult {
@@ -173,13 +258,14 @@ public struct Remover: Sendable {
             case .trash:
                 var location: NSURL?
                 try FileManager.default.trashItem(at: url, resultingItemURL: &location)
-                return .done(.trashed(location: location?.path))
+                let trashed = location?.path
+                return .done(.trashed(location: trashed), trashed.flatMap { TrashStamp(path: $0) })
             case .permanent:
                 try FileManager.default.removeItem(at: url)
-                return .done(.deleted)
+                return .done(.deleted, nil)
             }
         } catch {
-            if !exists(path) { return .done(mode == .trash ? .trashed(location: nil) : .deleted) }
+            if Presence(path: path) == .absent { return .done(mode == .trash ? .trashed(location: nil) : .deleted, nil) }
             if isPermissionError(error as NSError) { return .needsAdmin }
             return .failed(.message(error.localizedDescription))
         }
@@ -195,50 +281,87 @@ public struct Remover: Sendable {
         return false
     }
 
-    private static func isOwned(_ path: String, by uid: uid_t) -> Bool {
-        var info = stat()
-        return lstat(path, &info) == 0 && info.st_uid == uid
-    }
-
+    /// False only when nothing is at `path`. A path that cannot be checked, because a folder on the
+    /// way is closed to the user, counts as still there: "could not look" is not "gone".
     static func exists(_ path: String) -> Bool {
-        var info = stat()
-        return lstat(path, &info) == 0
+        Presence(path: path) != .absent
     }
 
-    private static func isGuardedBySystem(_ path: String) -> Bool {
-        var info = stat()
-        return lstat(path, &info) == 0 && Assembler.isGuardedBySystem(info)
+    private struct TrashProblem: Error {
+        var text: String
     }
 
-    /// The Trash that serves the volume `path` is on.
-    private static func trashFolder(for path: String, home: String) -> String {
-        let url = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
-                                               appropriateFor: URL(fileURLWithPath: path), create: false)
-        return url?.path ?? home + "/.Trash"
+    /// The Trash of the volume the item is on, made by the user if it is not there yet: a Trash
+    /// that root made would be root's, and root never works in a place the user may swap.
+    private func trashFolder(for target: RemovalTarget) -> Result<String, TrashProblem> {
+        let folder: String
+        if isFixture {
+            // A fixture's things never go to the real Trash.
+            folder = environment.home + "/.Trash"
+            do {
+                try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            } catch {
+                return .failure(TrashProblem(text: error.localizedDescription))
+            }
+        } else {
+            do {
+                folder = try FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
+                                                     appropriateFor: URL(fileURLWithPath: target.path), create: true).path
+            } catch {
+                return .failure(TrashProblem(text: error.localizedDescription))
+            }
+        }
+        guard let resolved = realpath(folder, nil) else {
+            return .failure(TrashProblem(text: String(cString: strerror(errno))))
+        }
+        defer { free(resolved) }
+        return .success(String(cString: resolved))
     }
 
     // MARK: Processes and volumes
 
-    private enum TerminationResult { case stopped, notPermitted }
+    private enum TerminationResult { case stopped, gone, notPermitted, survived }
 
-    private static func terminate(_ pid: pid_t) -> TerminationResult {
-        if kill(pid, SIGTERM) != 0 {
-            return errno == EPERM ? .notPermitted : .stopped
+    /// Signals `pid` only while it is still the process the scan saw, the same program started at
+    /// the same moment, and checks that again before every signal: process numbers are reused.
+    private static func terminate(_ pid: pid_t, path: String, started: UInt64?) -> TerminationResult {
+        func isTheOneFound() -> Bool {
+            Processes.executablePath(of: pid) == path && (started == nil || Processes.startTime(of: pid) == started)
         }
-        for _ in 0..<30 where Processes.isRunning(pid) {
+        guard isTheOneFound() else { return .gone }
+        if kill(pid, SIGTERM) != 0 {
+            return errno == EPERM ? .notPermitted : .gone
+        }
+        for _ in 0..<30 where isTheOneFound() {
             usleep(100_000)
         }
-        if Processes.isRunning(pid) {
+        if isTheOneFound() {
             kill(pid, SIGKILL)
-            usleep(300_000)
+            for _ in 0..<10 where isTheOneFound() {
+                usleep(50_000)
+            }
         }
-        return .stopped
+        return isTheOneFound() ? .survived : .stopped
     }
 
-    private static func discardFixtureFiles(_ paths: [String], as status: RemovalOutcome.Status) -> RemovalOutcome.Status {
-        for path in paths where exists(path) {
+    /// A fixture's receipts and volumes are plain files. They go only while they really are inside
+    /// the fixture: a link on the way must not take a file of the real machine along.
+    private func discardFixtureFiles(_ paths: [String], as status: RemovalOutcome.Status) -> RemovalOutcome.Status {
+        let root = environment.resolvingLinks.systemRoot
+        let rootKey = PathText.normalizedKey(root) ?? PathText.key(root)
+        for path in paths {
+            guard let clean = PathText.normalized(path) else { return .failed(.protectedLocation) }
+            guard let resolved = realpath((clean as NSString).deletingLastPathComponent, nil) else {
+                if errno == ENOENT || errno == ENOTDIR { continue }
+                return .failed(.message(String(cString: strerror(errno))))
+            }
+            let parent = String(cString: resolved)
+            free(resolved)
+            guard PathText.key(parent + "/").hasPrefix(rootKey + "/") else { return .failed(.protectedLocation) }
+            let target = parent + "/" + (clean as NSString).lastPathComponent
+            guard Presence(path: target) != .absent else { continue }
             do {
-                try FileManager.default.removeItem(atPath: path)
+                try FileManager.default.removeItem(atPath: target)
             } catch {
                 return .failed(.message(error.localizedDescription))
             }
@@ -247,13 +370,24 @@ public struct Remover: Sendable {
     }
 
     private static func eject(_ mountPoint: String) -> RemovalOutcome.Status {
-        guard exists(mountPoint) else { return .alreadyGone }
+        guard Presence(path: mountPoint) != .absent, isMountPoint(mountPoint) else { return .alreadyGone }
         guard let output = Shell.run("/usr/sbin/diskutil", ["eject", mountPoint]) else {
             return .failed(.message("diskutil"))
         }
-        if output.succeeded || !exists(mountPoint) { return .ejected }
+        // The disk decides, not the exit status: the volume is gone when nothing is mounted there.
+        if !isMountPoint(mountPoint) { return .ejected }
         let text = (output.stderr.isEmpty ? output.stdout : output.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         return .failed(.message(text))
+    }
+
+    /// True while a volume is mounted at `path` itself.
+    static func isMountPoint(_ path: String) -> Bool {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { return false }
+        let mountedOn = withUnsafePointer(to: &info.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        return mountedOn == path
     }
 
     // MARK: Privileged work
@@ -267,7 +401,7 @@ public struct Remover: Sendable {
 
     private func runPrivileged(_ steps: [PrivilegedScript.Step]) async -> PrivilegedResult {
         guard let elevator else { return .unavailable }
-        let script = PrivilegedScript(steps: steps, uid: environment.uid, gid: getgid()).render()
+        let script = PrivilegedScript(steps: steps, uid: environment.uid).render()
         do {
             return .completed(PrivilegedScript.parse(try await elevator.runAsRoot(script: script)))
         } catch ElevationError.cancelled {
@@ -289,6 +423,14 @@ public struct Remover: Sendable {
             case .file, .folder, .bundle, .symlink:
                 return mode == .trash ? .trashed(location: location) : .deleted
             }
+        case .alreadyGone:
+            return .alreadyGone
+        case .locationChanged:
+            return .failed(.locationChanged)
+        case .systemLocked:
+            return .failed(.protectedLocation)
+        case .stillRunning:
+            return .failed(.stillRunning)
         case .failed(let message):
             let denied = message.localizedCaseInsensitiveContains("Operation not permitted")
             return .failed(denied ? .accessDenied : .message(message))

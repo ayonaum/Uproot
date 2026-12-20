@@ -153,7 +153,7 @@ extension FoundItem {
         switch kind {
         case .receipt: "pkgutil"
         case .process:
-            if case .process(let pid, _) = detail { "PID \(pid) · \(Texts.folder(ofPath: path))" } else { Texts.folder(ofPath: path) }
+            if case .process(let pid, _, _) = detail { "PID \(pid) · \(Texts.folder(ofPath: path))" } else { Texts.folder(ofPath: path) }
         case .volume:
             if case .volume(let image?) = detail { "образ \(Texts.abbreviate(image))" } else { Texts.abbreviate(path) }
         case .file, .folder, .bundle, .symlink: Texts.folder(ofPath: path)
@@ -193,7 +193,25 @@ extension RemovalOutcome.Status {
         case .failed(.accessDenied): "нет доступа — включите полный доступ к диску"
         case .failed(.adminUnavailable): "нужны права администратора"
         case .failed(.protectedLocation): "стандартная папка или объект macOS — Uproot такие не удаляет"
+        case .failed(.locationChanged): "папку, где он лежал, подменили, пока шёл запрос пароля — ничего не удалено"
+        case .failed(.stillRunning): "процесс не завершился даже после принудительной остановки"
         case .failed(.message(let message)): message.isEmpty ? "не удалось удалить" : message
+        }
+    }
+}
+
+extension TrashRestore.Refusal {
+    /// Why the recorded object could not be returned from the Trash.
+    var text: String {
+        switch self {
+        case .outsideTrash: "Путь из журнала не ведёт в вашу Корзину."
+        case .usedAdministrator: "Объект перенесён с правами администратора. Верните его вручную через Finder."
+        case .missingStamp: "В журнале нет данных для проверки объекта. Верните его вручную через Finder."
+        case .changedItem: "Объект в Корзине отсутствует или заменён другим."
+        case .protectedDestination: "Прежнее место защищено или путь к нему проходит через ссылку."
+        case .occupiedDestination: "На прежнем месте уже есть объект с таким именем."
+        case .inaccessibleDestination: "Не удалось открыть или создать папку на прежнем месте. Проверьте права доступа."
+        case .moveFailed: "Не удалось переместить объект. Попробуйте вернуть его вручную через Finder."
         }
     }
 }

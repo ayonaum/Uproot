@@ -1,14 +1,12 @@
 import SwiftUI
 import UprootCore
 
-/// The executable has two jobs. Started normally it is the app; started with the helper
-/// flag it runs one privileged script for the app and exits (see `ElevationHelper`).
+/// Starts the app, unless a `--fixture` folder fails its check: a typo must not turn a test run
+/// into a run on the real disk. The executable has no other mode; administrator rights go
+/// through `osascript` (see `ElevationHelper`).
 @main
 enum Launcher {
     @MainActor static func main() {
-        if CommandLine.arguments.contains(ElevationHelper.flag) {
-            ElevationHelper.runAndExit()
-        }
         if let problem = LaunchOptions().fixtureProblem {
             FileHandle.standardError.write(Data("Uproot: \(problem)\n".utf8))
             exit(2)

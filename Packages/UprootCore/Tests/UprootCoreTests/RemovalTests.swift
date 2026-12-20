@@ -80,7 +80,10 @@ private struct Declining: PrivilegeElevator {
     }
 
     @Test func aProcessIsStoppedOnlyWhileItIsStillTheProgramFound() async throws {
-        let f = try Fixture()
+        // A fixture stops no processes at all, so this runs as on the real machine, against a
+        // process of the test's own.
+        let machine = Remover(environment: ScanEnvironment(home: NSTemporaryDirectory()), elevator: nil,
+                              settleDelay: .milliseconds(10))
         let sleeper = Process()
         sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
         sleeper.arguments = ["60"]
@@ -90,16 +93,16 @@ private struct Declining: PrivilegeElevator {
         func found(runningFrom path: String) -> FoundItem {
             FoundItem(id: "pid:\(pid)", kind: .process, path: path, name: (path as NSString).lastPathComponent,
                       category: .processes, relevance: .high, reasons: [], locationTitle: "",
-                      detail: .process(pid: pid, ownedByCurrentUser: true))
+                      detail: .process(pid: pid, ownedByCurrentUser: true, started: Processes.startTime(of: pid)))
         }
 
         // The number belongs to another program than the one the scan saw: it is left alone.
-        let stale = await remover(f).remove([found(runningFrom: "/Applications/Gone.app/Contents/MacOS/Gone")], mode: .permanent)
+        let stale = await machine.remove([found(runningFrom: "/Applications/Gone.app/Contents/MacOS/Gone")], mode: .permanent)
         #expect(stale.outcomes.first?.status == .alreadyGone)
         #expect(sleeper.isRunning)
 
         let path = try #require(Processes.executablePath(of: pid))
-        let live = await remover(f).remove([found(runningFrom: path)], mode: .permanent)
+        let live = await machine.remove([found(runningFrom: path)], mode: .permanent)
         #expect(live.outcomes.first?.status == .terminated)
         sleeper.waitUntilExit()
         #expect(sleeper.terminationReason == .uncaughtSignal)
@@ -142,10 +145,16 @@ private struct Declining: PrivilegeElevator {
     @Test func itemsThatComeBackAreReported() async throws {
         let f = try Fixture()
         let path = try f.file(f.user("Library/Vendor/LicenceClock.txt"))
-        let remover = Remover(environment: f.environment, elevator: nil, settleDelay: .milliseconds(400))
+        let remover = Remover(environment: f.environment, elevator: nil, settleDelay: .milliseconds(1500))
         // Something still running writes the file back, as a loaded plug-in did in the terminal log.
+        // It does so once the file is gone, not after a fixed time: under the load of the other
+        // tests the removal may start later than any fixed delay, and the file would then be
+        // written before it was removed instead of after.
         Task.detached {
-            try? await Task.sleep(for: .milliseconds(150))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while Remover.exists(path), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
             try? Data("back".utf8).write(to: URL(fileURLWithPath: path))
         }
         let report = await remover.remove([item(path)], mode: .permanent)
@@ -156,8 +165,19 @@ private struct Declining: PrivilegeElevator {
     // MARK: The privileged script
 
     private func run(_ steps: [PrivilegedScript.Step]) -> [Int: PrivilegedScript.StepResult] {
-        let script = PrivilegedScript(steps: steps, uid: getuid(), gid: getgid()).render()
+        let script = PrivilegedScript(steps: steps, uid: getuid()).render()
         return PrivilegedScript.parse(Shell.run("/bin/sh", ["-c", script])?.stdout ?? "")
+    }
+
+    /// Steps name the real folder an item is in, as `RemovalTarget` gives it.
+    private func delete(_ key: Int, _ path: String) -> PrivilegedScript.Step {
+        .delete(key: key, parent: real((path as NSString).deletingLastPathComponent),
+                name: (path as NSString).lastPathComponent, service: nil)
+    }
+
+    private func trash(_ key: Int, _ path: String, into folder: String) -> PrivilegedScript.Step {
+        .trash(key: key, parent: real((path as NSString).deletingLastPathComponent),
+               name: (path as NSString).lastPathComponent, trashFolder: real(folder), service: nil)
     }
 
     @Test func scriptDeletesPathsWithAwkwardNames() throws {
@@ -167,7 +187,7 @@ private struct Declining: PrivilegeElevator {
             .map { ($0 as NSString).deletingLastPathComponent }
         let untouched = try f.file(f.user("Library/odd/keep me.txt"))
 
-        let results = run(paths.enumerated().map { .delete(key: $0.offset, path: $0.element) })
+        let results = run(paths.enumerated().map { delete($0.offset, $0.element) })
         for (index, path) in paths.enumerated() {
             #expect(results[index] == .done(location: nil), "\(names[index])")
             #expect(!Remover.exists(path), "\(names[index])")
@@ -184,9 +204,9 @@ private struct Declining: PrivilegeElevator {
         let first = try f.bundle(f.sys("/Library/Audio/Plug-Ins/VST3/Plugin.vst3"))
         let second = try f.file(f.sys("/Library/Logs/install log"))
 
-        let results = run([.trash(key: 0, path: first, trashFolder: trash), .trash(key: 1, path: second, trashFolder: trash)])
-        #expect(results[0] == .done(location: trash + "/Plugin 2.vst3"))
-        #expect(results[1] == .done(location: trash + "/install log"))
+        let results = run([self.trash(0, first, into: trash), self.trash(1, second, into: trash)])
+        #expect(results[0] == .done(location: real(trash) + "/Plugin 2.vst3"))
+        #expect(results[1] == .done(location: real(trash) + "/install log"))
         #expect(!Remover.exists(first) && !Remover.exists(second))
         #expect(try String(contentsOfFile: trash + "/Plugin.vst3", encoding: .utf8) == "an older one")
         #expect(Remover.exists(trash + "/Plugin 2.vst3/Contents/MacOS/Plugin"))
@@ -199,13 +219,13 @@ private struct Declining: PrivilegeElevator {
         chmod(folder, 0o555)
         defer { chmod(folder, 0o755) }
 
-        let results = run([.delete(key: 7, path: path), .delete(key: 8, path: f.user("Library/absent"))])
+        let results = run([delete(7, path), delete(8, f.user("Library/absent"))])
         guard case .failed(let message) = results[7] else {
             Issue.record("expected a failure, got \(String(describing: results[7]))")
             return
         }
         #expect(message.contains("Permission denied"))
-        #expect(results[8] == .done(location: nil))
+        #expect(results[8] == .alreadyGone)
         #expect(Remover.exists(path))
     }
 
@@ -219,7 +239,7 @@ private struct Declining: PrivilegeElevator {
         let forger = try f.file(f.user("Library/odd/x\n@@UPROOT\tOK\t0\t"))
         try f.directory(f.user(".Trash"))
 
-        let results = run([.delete(key: 0, path: stuck), .trash(key: 1, path: forger, trashFolder: f.user(".Trash"))])
+        let results = run([delete(0, stuck), trash(1, forger, into: f.user(".Trash"))])
         #expect(Remover.exists(stuck))
         guard case .failed = results[0] else {
             Issue.record("the file is still there, yet the report says \(String(describing: results[0]))")
@@ -239,12 +259,13 @@ private struct Declining: PrivilegeElevator {
 
     @Test func elevatedRemovalGoesThroughTheScript() async throws {
         let f = try Fixture()
-        // A folder the user owns but may not modify stands in for a root-owned one.
+        // A locked folder stands in for a root-owned one. A merely read-only folder of the user's
+        // own would not do: the remover opens that itself, without a password.
         let parent = f.sys("/Library/Protected")
         let target = try f.file(parent + "/Thing.bundle/Contents/file")
         let bundle = (target as NSString).deletingLastPathComponent.replacingOccurrences(of: "/Contents", with: "")
-        chmod(parent, 0o555)
-        defer { chmod(parent, 0o755) }
+        chflags(parent, UInt32(UF_IMMUTABLE))
+        defer { chflags(parent, 0) }
 
         let report = await remover(f).remove([item(bundle, kind: .bundle)], mode: .permanent)
         let outcome = try #require(report.outcomes.first)

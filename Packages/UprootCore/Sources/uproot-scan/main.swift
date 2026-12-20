@@ -49,6 +49,23 @@ func mark(_ relevance: Relevance) -> String {
     }
 }
 
+/// A name containing a newline must not start another result row in the scan report.
+func escaped(_ text: String) -> String {
+    var result = ""
+    for scalar in text.unicodeScalars {
+        switch scalar.value {
+        case 0x5C: result += "\\\\"
+        case 0x0A: result += "\\n"
+        case 0x0D: result += "\\r"
+        case 0x09: result += "\\t"
+        case 0...0x1F, 0x7F...0x9F, 0x2028, 0x2029:
+            result += "\\u{\(String(scalar.value, radix: 16, uppercase: true))}"
+        default: result.unicodeScalars.append(scalar)
+        }
+    }
+    return result
+}
+
 var category: ItemCategory?
 for item in result.items where showLow || item.relevance > .low {
     if item.category != category {
@@ -58,12 +75,18 @@ for item in result.items where showLow || item.relevance > .low {
     let indent = item.parentID == nil ? "" : "    "
     let admin = item.needsAdmin ? " (admin)" : ""
     let extra = item.unrelatedChildCount > 0 ? " (+\(item.unrelatedChildCount) unrelated inside)" : ""
-    print("\(indent)\(mark(item.relevance)) \(item.path)\(admin)\(extra)")
-    print("\(indent)      \(item.reasons.map { String(describing: $0) }.joined(separator: "; "))")
+    let reasons = item.reasons.map { String(describing: $0) }.joined(separator: "; ")
+    print("\(indent)\(mark(item.relevance)) \(escaped(item.path))\(admin)\(extra)")
+    print("\(indent)      \(escaped(reasons))")
 }
 
 let low = result.items.filter { $0.relevance == .low }.count
 print("\n\(result.items.count - low) items, \(low) doubtful\(showLow ? "" : " (hidden; pass --all)")")
 print("scanned \(result.entriesScanned) entries in \(String(format: "%.2f", result.duration)) s")
-if !result.identifiers.isEmpty { print("bundle identifiers: \(result.identifiers.joined(separator: ", "))") }
-if result.unreadableCount > 0 { print("could not read \(result.unreadableCount) folders, e.g. \(result.unreadableSample.prefix(3).joined(separator: ", "))") }
+if !result.identifiers.isEmpty {
+    print("bundle identifiers: \(result.identifiers.map(escaped).joined(separator: ", "))")
+}
+if result.unreadableCount > 0 {
+    let sample = result.unreadableSample.prefix(3).map(escaped).joined(separator: ", ")
+    print("could not read \(result.unreadableCount) folders, e.g. \(sample)")
+}

@@ -36,6 +36,7 @@ final class HitCollector: @unchecked Sendable {
     /// A file search lists matches inside matching folders too, as `find` would.
     private let listsInsideMatches: Bool
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let logger = Logger(subsystem: "app.uproot.Uproot", category: "scan")
 
     init(terms: TermSet, layout: ScanLayout, placement: PlacementResolver, options: ScanOptions, excludes: [String],
          listsInsideMatches: Bool = false) {
@@ -53,7 +54,7 @@ final class HitCollector: @unchecked Sendable {
     var unreadable: (sample: [String], count: Int) { state.withLock { ($0.unreadable, $0.unreadableCount) } }
 
     func noteUnreadable(path: String, code: Int32) {
-        guard code == EACCES || code == EPERM else { return }
+        guard code == EACCES || code == EPERM || code == ESTALE || code == ELOOP || code == ENOTDIR else { return }
         state.withLock {
             $0.unreadableCount += 1
             if $0.unreadable.count < 200 { $0.unreadable.append(path) }
@@ -66,16 +67,26 @@ final class HitCollector: @unchecked Sendable {
         return excludes.contains { lowered.contains($0) }
     }
 
+    /// Replacing a bad byte with U+FFFD could point the scan at a different file.
+    static func decodeName(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
+        String(bytes: bytes, encoding: .utf8)
+    }
+
     /// The walker's callback. Runs on many threads at once.
     func visit(parent: WalkDirectory, name bytes: UnsafeBufferPointer<UInt8>, type: EntryType,
                scratch: inout [UInt8]) -> WalkDirectory? {
         // Most names cannot match; settle those without building a String.
         let isASCII = NameFolding.squashASCII(bytes, into: &scratch)
         if isASCII && !terms.mayMatch(scratch) {
-            return type == .directory ? descend(parent: parent, name: String(decoding: bytes, as: UTF8.self)) : nil
+            guard type == .directory, parent.remainingDepth > 0 else { return nil }
+            // squashASCII already verified every byte of this directory name.
+            return descend(parent: parent, name: String(decoding: bytes, as: UTF8.self))
         }
 
-        let name = String(decoding: bytes, as: UTF8.self)
+        guard let name = Self.decodeName(bytes) else {
+            logger.error("Skipping a name with invalid UTF-8 in \(parent.path, privacy: .private)")
+            return nil
+        }
         if name == ".DS_Store" || name == ".localized" { return nil }
         let evaluation = terms.evaluate(NameFolding.fold(name))
         if evaluation.isEmpty {

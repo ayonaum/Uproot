@@ -111,13 +111,15 @@ final class AppModel {
 
     // MARK: Removal, access, history
 
-    var removalMode: RemovalMode {
-        didSet { UserDefaults.standard.set(removalMode.rawValue, forKey: "removalMode") }
-    }
+    var removalMode: RemovalMode
     var removal: RemovalSession?
     private(set) var hasFullDiskAccess = true
     private(set) var recentQueries: [SearchQuery] = []
     private(set) var history: [HistoryEntry] = []
+    /// Keep failed writes available even after the removal sheet closes.
+    private(set) var unsavedEntries: Set<UUID> = []
+    private(set) var savingEntries: Set<UUID> = []
+    private(set) var isRestoring = false
     var showsHistory = false
     var showsOptions = false
 
@@ -125,6 +127,7 @@ final class AppModel {
     /// Running against a fixture tree instead of the real disk; see `LaunchOptions`.
     let isFixture: Bool
     private let store: HistoryStore
+    private let storeQueue = DispatchQueue(label: "app.uproot.Uproot.history")
     private let launch: LaunchOptions
     private var scanTask: Task<Void, Never>?
     private var sizeTask: Task<Void, Never>?
@@ -132,9 +135,12 @@ final class AppModel {
 
     init(launch: LaunchOptions = LaunchOptions()) {
         self.launch = launch
-        // `Launcher` refuses to start with a fixture folder that fails the check, so the real
-        // disk is only ever reached here when no fixture was asked for.
-        if let root = launch.fixtureRoot, launch.fixtureProblem == nil {
+        if let root = launch.fixtureRoot {
+            // The marker or the home may have changed since Launcher checked them.
+            if let problem = launch.fixtureProblem {
+                FileHandle.standardError.write(Data("Uproot: \(problem)\n".utf8))
+                exit(2)
+            }
             environment = ScanEnvironment(systemRoot: root, home: root + "/Users/tester")
             store = HistoryStore(folder: URL(fileURLWithPath: root + "/.uproot"))
             isFixture = true
@@ -145,15 +151,19 @@ final class AppModel {
         }
         Texts.environment = environment
         grouping = Grouping(rawValue: UserDefaults.standard.string(forKey: "grouping") ?? "") ?? .category
-        removalMode = RemovalMode(rawValue: UserDefaults.standard.string(forKey: "removalMode") ?? "") ?? .trash
-        recentQueries = store.recentQueries()
-        history = store.entries()
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        removalMode = RemovalMode(rawValue: arguments["removalMode"] as? String ?? "") ?? .trash
+        Task {
+            let (queries, entries) = await accessStore { ($0.recentQueries(), $0.entries()) }
+            recentQueries = queries
+            mergeHistory(entries)
+        }
         refreshAccess()
 
         target = launch.target
         products = launch.products
         vendors = launch.vendors
-        if launch.startScan { startScan() }
+        if launch.startScan { startScan(removeAfterScan: launch.removeAfterScan && isFixture) }
         if launch.show == "history" { showsHistory = true }
         if launch.show == "options" { showsOptions = true }
     }
@@ -196,13 +206,23 @@ final class AppModel {
     }
 
     func clearRecentQueries() {
-        store.clearRecentQueries()
-        recentQueries = []
+        Task {
+            if await accessStore({ $0.clearRecentQueries() }) {
+                recentQueries = []
+            } else {
+                notice = "Не удалось очистить список недавних поисков."
+            }
+        }
     }
 
     // MARK: Scanning
 
     func startScan() {
+        startScan(removeAfterScan: false)
+    }
+
+    /// Only the scan started by the launch arguments may remove its own results unattended.
+    private func startScan(removeAfterScan: Bool) {
         // A removal works from the list on screen and ends with a search of its own.
         // A second search underneath it would leave the two fighting over the result.
         guard removal == nil else { return }
@@ -215,13 +235,19 @@ final class AppModel {
         }
         let rejected = query.rejectedTerms
         notice = rejected.isEmpty ? nil : "Слишком короткие названия пропущены: \(rejected.joined(separator: ", "))"
-        store.noteSearch(query)
-        recentQueries = store.recentQueries()
-
         scanTask?.cancel()
         sizeTask?.cancel()
         scanGeneration += 1
         let generation = scanGeneration
+        Task {
+            let saved = await accessStore { $0.noteSearch(query) ? $0.recentQueries() : nil }
+            guard generation == scanGeneration else { return }
+            if let saved {
+                recentQueries = saved
+            } else {
+                notice = [notice, "Не удалось сохранить недавний поиск."].compactMap { $0 }.joined(separator: " ")
+            }
+        }
         phase = .scanning
         progress = ScanProgress()
         scanTask = Task {
@@ -235,7 +261,7 @@ final class AppModel {
                 expandedDoubtfulSections = Set(doubtfulSections.map(\.id))
             }
             if launch.show == "confirm" { requestRemoval() }
-            if launch.removeAfterScan, isFixture {
+            if removeAfterScan, isFixture, !Task.isCancelled {
                 requestRemoval()
                 performRemoval()
             }
@@ -387,9 +413,11 @@ final class AppModel {
                 Task { @MainActor in session.progress = progress }
             }
             session.report = report
+            let entry = HistoryEntry(id: session.id, query: query, report: report)
+            history.insert(entry, at: 0)
+            unsavedEntries.insert(entry.id)
+            saveEntry(entry.id)
             session.stage = .finished
-            store.append(HistoryEntry(query: query, report: report))
-            history = store.entries()
 
             // What went is not a result any more. The second look below takes a while, and the
             // list must not go on offering, checked, the things that were just removed.
@@ -417,23 +445,64 @@ final class AppModel {
 
     // MARK: History and access
 
-    func clearHistory() {
-        store.clearEntries()
-        history = []
+    /// Keep file locks and JSON work off the main thread, in the order requested by the window.
+    private func accessStore<Value: Sendable>(_ operation: @escaping @Sendable (HistoryStore) -> Value) async -> Value {
+        await withCheckedContinuation { continuation in
+            storeQueue.async { [store] in
+                continuation.resume(returning: operation(store))
+            }
+        }
+    }
+
+    /// A slow initial read can finish after a removal. Keep any reports still waiting to be saved.
+    private func mergeHistory(_ entries: [HistoryEntry]) {
+        history = history.filter { unsavedEntries.contains($0.id) } + entries.filter { !unsavedEntries.contains($0.id) }
+    }
+
+    /// A retry uses the original report and never invokes the remover a second time.
+    func saveEntry(_ id: UUID) {
+        guard unsavedEntries.contains(id), let entry = history.first(where: { $0.id == id }),
+              savingEntries.insert(id).inserted else { return }
+        Task {
+            defer { savingEntries.remove(id) }
+            let saved = await accessStore { $0.append(entry) ? $0.entries() : nil }
+            guard let saved else { return }
+            unsavedEntries.remove(id)
+            mergeHistory(saved)
+        }
+    }
+
+    func clearHistory() async -> String? {
+        let current = Set(history.map(\.id))
+        guard await accessStore({ $0.clearEntries() }) else { return "Не удалось очистить журнал." }
+        history.removeAll { current.contains($0.id) }
+        unsavedEntries.subtract(current)
+        return nil
     }
 
     /// Moves a trashed item back to where it was. Returns a message when that fails.
-    func putBack(_ outcome: RemovalOutcome, in entry: HistoryEntry) -> String? {
-        do {
-            try TrashRestore.putBack(outcome)
-        } catch {
-            return error.localizedDescription
+    func putBack(_ outcome: RemovalOutcome, in entry: HistoryEntry) async -> String? {
+        guard !isRestoring, !savingEntries.contains(entry.id) else { return nil }
+        isRestoring = true
+        defer { isRestoring = false }
+        var updated = entry
+        updated.report.outcomes.removeAll { $0.id == outcome.id }
+        let inMemory = unsavedEntries.contains(entry.id)
+        let result: Result<Bool, TrashRestore.Refusal> = await accessStore { [environment, updated] store in
+            do throws(TrashRestore.Refusal) {
+                try TrashRestore.putBack(outcome, environment: environment)
+                return .success(inMemory || store.replace(updated))
+            } catch {
+                return .failure(error)
+            }
         }
-        var entry = entry
-        entry.report.outcomes.removeAll { $0.id == outcome.id }
-        store.replace(entry)
-        history = store.entries()
-        return nil
+        switch result {
+        case .failure(let reason):
+            return "Не удалось вернуть «\(outcome.name)». \(reason.text)"
+        case .success(let saved):
+            if let index = history.firstIndex(where: { $0.id == entry.id }) { history[index] = updated }
+            return saved ? nil : "Объект «\(outcome.name)» возвращён. Не удалось обновить журнал."
+        }
     }
 
     func refreshAccess() {
@@ -447,11 +516,12 @@ final class AppModel {
 ///     --files           search for files by name instead of for a program
 ///     --vendor <text>   a company name; may be repeated
 ///     --scan            start searching at once
-///     --fixture <path>  treat <path> as the disk root and <path>/Users/tester as the home folder
+///     --fixture <path>  use an absolute root marked by make-fixture.sh and its real Users/tester directory
 ///     --show <what>     open "confirm", "history", "options" or "doubtful" once ready
 ///     --filter <text>   start with the result list filtered
 ///     --window <WxH>    open the window at this size, in points
-///     --remove          with --fixture only: remove what the scan preselects, without asking
+///     --remove          with --fixture and --scan only, remove the initial scan's selection once
+///     -removalMode permanent    start in permanent mode for this launch only
 struct LaunchOptions {
     var target = SearchTarget.program
     var products: [String] = []
@@ -475,6 +545,10 @@ struct LaunchOptions {
             case "--fixture":
                 // No value at all still means "a fixture was asked for", so that it fails the check.
                 let path = value() ?? ""
+                guard path.hasPrefix("/") else {
+                    fixtureRoot = path
+                    continue
+                }
                 // The real path: "/tmp/x" and "/private/tmp/x" must not look like two places.
                 fixtureRoot = realpath(path, nil).map { resolved in
                     defer { free(resolved) }
@@ -499,13 +573,15 @@ struct LaunchOptions {
     /// "/" must therefore stop the launch, never quietly turn it into a run on the real disk.
     var fixtureProblem: String? {
         guard let root = fixtureRoot else { return nil }
-        guard root.hasPrefix("/"), root != "/" else {
-            return "--fixture needs the full path of a fixture folder, not \"\(root)\""
+        switch FixtureCheck.problem(at: root) {
+        case .invalidRoot: return "--fixture needs an absolute path to an existing folder other than /"
+        case .systemVolume: return "--fixture cannot use the system Data volume as its root"
+        case .unknownHome: return "--fixture could not verify the current user's home directory"
+        case .containsHome: return "--fixture cannot use the home directory or any of its parents"
+        case .invalidMarker:
+            return "\(root) needs a regular .uproot-fixture file owned by you (use Tools/make-fixture.sh)"
+        case .invalidTester: return "\(root) needs real Users and Users/tester directories without symbolic links"
+        case nil: return nil
         }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root + "/Users/tester", isDirectory: &isDirectory), isDirectory.boolValue else {
-            return "\(root) is not a fixture: it has no Users/tester folder (build one with Tools/make-fixture.sh)"
-        }
-        return nil
     }
 }

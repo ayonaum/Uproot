@@ -36,24 +36,25 @@ struct Receipts: Sendable {
     }
 
     /// Absolute paths of everything the package installed, folders included.
+    ///
+    /// The receipt and its bill of materials are only text. Every path is put together from the
+    /// install prefix and the line, then normalized, and a path that climbs with ".." anywhere,
+    /// in the prefix too, is left out: "/Applications/../System" is not under /Applications.
     func payload(of record: ReceiptRecord) -> [String] {
         guard FileManager.default.fileExists(atPath: record.bomPath),
               let output = Shell.run("/usr/bin/lsbom", ["-s", record.bomPath]), output.succeeded else { return [] }
-        var prefix = record.installPrefix
-        while prefix.hasPrefix("/") { prefix.removeFirst() }
-        while prefix.hasSuffix("/") { prefix.removeLast() }
 
         var paths: [String] = []
         for line in output.stdout.split(separator: "\n") {
             var relative = Substring(line)
             if relative.hasPrefix("./") { relative = relative.dropFirst(2) } else if relative == "." { continue }
-            guard !relative.isEmpty, !relative.split(separator: "/").contains("..") else { continue }
-            var full = prefix.isEmpty ? String(relative) : prefix + "/" + relative
+            guard !relative.isEmpty, var full = PathText.normalized("/" + record.installPrefix + "/" + relative),
+                  full != "/" else { continue }
             // Packages write through the "/etc", "/var" and "/tmp" links; the scan names the real folders.
-            for alias in ["etc", "var", "tmp"] where full == alias || full.hasPrefix(alias + "/") {
-                full = "private/" + full
+            for alias in ["/etc", "/var", "/tmp"] where full == alias || full.hasPrefix(alias + "/") {
+                full = "/private" + full
             }
-            paths.append(environment.sys("/") + full)
+            paths.append(environment.sys(full))
         }
         return paths
     }

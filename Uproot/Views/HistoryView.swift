@@ -7,6 +7,7 @@ struct HistoryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var expanded: Set<UUID> = []
     @State private var message: String?
+    @State private var isClearing = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -15,7 +16,14 @@ struct HistoryView: View {
                     .font(.system(size: 15, weight: .semibold))
                 Spacer()
                 if !model.history.isEmpty {
-                    Button("Очистить журнал", action: model.clearHistory)
+                    Button("Очистить журнал") {
+                        isClearing = true
+                        Task {
+                            message = await model.clearHistory()
+                            isClearing = false
+                        }
+                    }
+                    .disabled(isClearing || model.isRestoring || !model.savingEntries.isEmpty)
                 }
                 Button("Закрыть") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -39,6 +47,7 @@ struct HistoryView: View {
                     }
                     .padding(16)
                 }
+                .disabled(isClearing)
             }
 
             if let message {
@@ -97,9 +106,14 @@ private struct EntryCard: View {
             .contentShape(Rectangle())
             .onTapGesture(perform: toggle)
 
+            if model.unsavedEntries.contains(entry.id) {
+                JournalLine(id: entry.id)
+                    .padding([.horizontal, .bottom], 12)
+            }
+
             if isExpanded {
                 Divider()
-                VStack(alignment: .leading, spacing: 7) {
+                LazyVStack(alignment: .leading, spacing: 7) {
                     ForEach(report.outcomes) { outcome in
                         OutcomeRow(outcome: outcome, entry: entry, message: $message)
                     }
@@ -116,6 +130,7 @@ private struct OutcomeRow: View {
     let outcome: RemovalOutcome
     let entry: HistoryEntry
     @Binding var message: String?
+    @State private var canPutBack = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -133,21 +148,43 @@ private struct OutcomeRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
-            if case .trashed(let location?) = outcome.status {
-                if TrashRestore.canPutBack(outcome) {
+            if case .trashed(let location) = outcome.status {
+                if outcome.usedAdmin {
+                    Text("вернуть вручную")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .help(TrashRestore.Refusal.usedAdministrator.text)
+                } else if canPutBack {
                     Button("Вернуть") {
-                        message = model.putBack(outcome, in: entry).map { "Не удалось вернуть «\(outcome.name)»: \($0)" }
+                        Task {
+                            message = await model.putBack(outcome, in: entry)
+                            if message != nil { await checkRestore() }
+                        }
                     }
+                    .disabled(model.isRestoring || model.savingEntries.contains(entry.id))
                     .help("Переместить из Корзины на прежнее место")
                 }
-                Button {
-                    Finder.reveal(path: location)
-                } label: {
-                    Image(systemName: "magnifyingglass")
+                if let location, !location.isEmpty {
+                    Button {
+                        Finder.reveal(path: location)
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .help("Показать в Корзине")
                 }
-                .help("Показать в Корзине")
             }
         }
         .controlSize(.small)
+        .task(id: outcome) { await checkRestore() }
+    }
+
+    /// A file may have been replaced while the journal was open.
+    private func checkRestore() async {
+        canPutBack = false
+        guard case .trashed = outcome.status, !outcome.usedAdmin else { return }
+        let allowed = await Task.detached(priority: .userInitiated) { [outcome, environment = model.environment] in
+            TrashRestore.canPutBack(outcome, environment: environment)
+        }.value
+        if !Task.isCancelled { canPutBack = allowed }
     }
 }

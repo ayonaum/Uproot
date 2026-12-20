@@ -25,11 +25,11 @@ Doing this by hand means several searches, reading paths, deciding which `terrai
 - **Two search modes.** Look for a program and everything it left behind, or search any files and folders by name.
 - **More than file names.** Uproot follows bundle identifiers, installer receipts, launch agents and daemons, command-line symlinks, running processes, mounted installer images, Windows programs in CrossOver/Wine bottles, and the FL Studio plug-in database.
 - **Vendor search.** Add the developer or publisher and Uproot also finds folders named after the company and what is inside them.
-- **Conservative preselection.** Only items Uproot is confident about are checked. Everything doubtful stays unchecked and is explained.
+- **Conservative preselection.** Only items Uproot is confident about are checked. Everything doubtful stays unchecked and is explained. Standard macOS folders and the data of built-in apps are never offered, however the search is worded; a folder directly in `/Library` or `~/Library` is checked only when an installer receipt or the program's bundle identifier confirms it, and what is found only by an identifier that does not name the program (`com.microsoft.VSCode` for “Visual Studio Code”) is shown unchecked.
 - **One password prompt.** Whatever needs administrator rights is collected into a single script and run once.
-- **Trash by default.** Items go to the Trash, or can be deleted permanently if you choose.
+- **Trash by default.** Items go to the Trash, or can be deleted permanently if you choose. Every launch starts with the Trash.
 - **Verification after removal.** Uproot scans again and tells you what is still there.
-- **Removal journal.** Every operation is recorded, and trashed items can be put back from the journal — except those moved with administrator rights, which have to be restored from the Trash by hand.
+- **Removal journal.** Every operation is recorded, and trashed items can be put back from the journal — except those moved with administrator rights, which have to be restored from the Trash by hand. Before putting an item back, Uproot checks that the Trash still holds the very file it put there and that the old place is not a protected folder.
 - **No network access.** The app does not connect anywhere; everything happens on your Mac.
 
 ## Requirements
@@ -40,7 +40,7 @@ Doing this by hand means several searches, reading paths, deciding which `terrai
 
 ## Install
 
-1. Download the latest `.dmg` from the [Releases](../../releases) page.
+1. Download the latest `.dmg` from the [Releases](../../releases) page, together with its checksum `Uproot-<version>.dmg.sha256`. In the folder with both files, `shasum -a 256 -c Uproot-<version>.dmg.sha256` must print `OK`; anything else means the image is not the one that was published.
 2. Open the image and drag **Uproot** onto the **Applications** folder.
 3. The app is not notarized by Apple, so the first launch has to be approved by hand:
    - **macOS 15 or later:** open Uproot from Applications, click **Done** in the warning, then go to **System Settings → Privacy & Security**, scroll down to the Uproot line, and click **Open Anyway**.
@@ -130,7 +130,7 @@ flowchart LR
 4. **Check receipts.** Installer receipts that match the product are listed, and files installed by those packages are added even when their own names say nothing.
 5. **Add what hangs off the found items.** Launch jobs, command-line links, mounted images, processes, CrossOver/Wine programs, and FL Studio database entries.
 6. **Score and group.** A verdict depends on two things: how well the name matches, and where the item sits. A strong match in an install location is trusted. The same match deep inside another program's files is shown but left unchecked. Nothing among your personal documents is ever preselected.
-7. **Remove.** Everything the current user may do is done directly. The rest is collected into one shell script and run with administrator rights, so there is a single password prompt. Processes are stopped first, then volumes are ejected, files are trashed or deleted, and receipts are forgotten. Launch daemons are unloaded with `launchctl bootout`; after an Audio Unit is removed, `AudioComponentRegistrar` is restarted.
+7. **Remove.** Everything the current user may do is done directly. The rest is collected into one shell script and run with administrator rights, so there is a single password prompt. Processes are stopped first, then volumes are ejected, files are trashed or deleted, and receipts are forgotten. Launch daemons are unloaded with `launchctl bootout` once their plist is gone, and a launch agent whose plist stays is loaded again; after an Audio Unit is removed, `AudioComponentRegistrar` is restarted. Root works only inside the folder Uproot checked and refuses if that folder was replaced while the password prompt was open; nothing it moves to the Trash changes owner. The password prompt is shown by `osascript`, with Uproot's text.
 8. **Verify.** Uproot scans again and reports what remains. If something reappears, the program or plug-in is probably still running — for example, loaded in a DAW. Close it and repeat.
 
 The matching rules live in [`RelevanceScorer.swift`](Packages/UprootCore/Sources/UprootCore/Classify/RelevanceScorer.swift), and the standard macOS folder layout is described in [`Placement.swift`](Packages/UprootCore/Sources/UprootCore/Classify/Placement.swift).
@@ -140,12 +140,13 @@ The matching rules live in [`RelevanceScorer.swift`](Packages/UprootCore/Sources
 `Tools/make-fixture.sh` builds a small fake Mac in a folder, reproducing the clean-up scenarios this app was written for. In this mode Uproot never leaves the folder and never touches real system records.
 
 ```sh
-Tools/make-fixture.sh /tmp/uproot-playground
-open /Applications/Uproot.app --args --fixture /tmp/uproot-playground \
+FX="$(mktemp -d)/fx"
+Tools/make-fixture.sh "$FX"
+open /Applications/Uproot.app --args --fixture "$FX" \
     --name Terrain --name "Terrain FX" --vendor "Waves Crate" --scan
 ```
 
-The folder must be given as a full path and must contain `Users/tester`. With an empty value, `/`, or a typo in the path, the app refuses to start rather than silently working on the real disk.
+The folder must be given as a full path and must have been made by `Tools/make-fixture.sh`: the script leaves a `.uproot-fixture` marker in it, and `Users` and `Users/tester` must be real folders, not links. With an empty value, `/`, a folder without the marker, or a typo in the path, the app refuses to start rather than silently working on the real disk. Fixtures made by earlier versions have no marker: make them again.
 
 ## Command line
 
@@ -170,18 +171,19 @@ The app itself also accepts launch arguments:
 | `--vendor <text>` | A company name; may be repeated |
 | `--files` | Search for files by name instead of for a program |
 | `--scan` | Start searching at once |
-| `--fixture <path>` | Treat `<path>` as the disk root and `<path>/Users/tester` as the home folder |
+| `--fixture <path>` | Treat `<path>` as the disk root and `<path>/Users/tester` as the home folder; `<path>` must carry the `.uproot-fixture` marker of `Tools/make-fixture.sh` |
 | `--show <what>` | Open `confirm`, `history`, `options`, or `doubtful` once ready |
 | `--filter <text>` | Start with the result list filtered |
 | `--window <WxH>` | Open the window at this size, in points |
-| `--remove` | With `--fixture` only: remove what the scan preselects, without asking |
+| `--remove` | With `--fixture` and `--scan` only: once, remove what the first scan preselects, without asking |
+| `-removalMode permanent` | Start this launch with **Delete permanently**; without it every launch starts with the Trash |
 
 ## Building from source
 
 You need Xcode 26 or newer.
 
 ```sh
-Tools/build.sh             # build dist/Uproot.app, sign with a developer certificate if one exists
+Tools/build.sh             # build dist/Uproot.app, sign with a developer certificate if one exists; stops if signing fails
 Tools/build.sh --adhoc     # local ad-hoc signature only
 cd Packages/UprootCore && swift test
 ```
@@ -189,7 +191,8 @@ cd Packages/UprootCore && swift test
 To hand the app to another Mac, build a disk image:
 
 ```sh
-Tools/make-dmg.sh          # dist/Uproot-<version>.dmg: the app, an Applications shortcut, and install notes
+Tools/make-dmg.sh          # dist/Uproot-<version>.dmg: the app, an Applications shortcut, and install notes,
+                           # plus dist/Uproot-<version>.dmg.sha256 to publish next to it
 ```
 
 The app is built with **Hardened Runtime**, and `Tools/build.sh` checks that the finished build has it. Without it, any program could load its own code into Uproot and borrow its Full Disk Access.
@@ -214,12 +217,13 @@ Tools/                      build, disk image, icon, test disk
 
 ## Known limitations
 
-- Running the administrator script as root after the password prompt has not been verified on a live system. The prompt itself works, and the script is covered by tests without elevation.
+- Running the administrator script as root after a real password prompt has not been verified on a live system. The way the script reaches root (`osascript`, a file checked by its SHA-256) and the script itself are tested without elevation.
+- The password prompt names `osascript`, the program that asks macOS for the rights; the text in it is Uproot's.
+- Journal entries written by earlier versions cannot be put back from the app: they lack the record of which file is in the Trash. Use **Put Back** in the Finder.
 - Items trashed with administrator rights can only be restored manually from the Trash.
 - Login items added through **System Settings → General → Login Items** are not shown: macOS does not expose them without root.
 - Short names (up to four letters) are matched as whole words only, so “SEB” does not find “Sebastian”. Digits and hyphens inside such a name are treated as part of it: “Pro-Q” finds “FabFilter Pro-Q 3”, and “C1” finds “C1 comp”.
 - A generic word instead of a name (“Helper”, “Agent”, “Preferences”) will match files from many programs, and some of them will be checked. Read the list before removing, and add the vendor to the search.
-- The administrator prompt from a Hardened Runtime build has not been verified on a live system. The mechanism (`do shell script` in a protected process) is tested without elevation.
 - The interface is currently Russian-only.
 
 ## FAQ

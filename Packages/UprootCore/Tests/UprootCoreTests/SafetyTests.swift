@@ -74,15 +74,65 @@ import Testing
     }
 
     /// Xcode, Keynote and the like are Apple's too, but they are uninstalled like anyone else's.
+    /// A fixture's Xcode cannot carry Apple's signature, so the test vouches for it.
     @Test func anAppleAppThatCanBeUninstalledKeepsItsLeftovers() async throws {
         let f = try Fixture()
         try f.bundle(f.sys("/Applications/Xcode.app"), identifier: "com.apple.dt.Xcode")
         try f.file(f.user("Library/Preferences/com.apple.dt.Xcode.plist"))
         try f.file(f.user("Library/Caches/com.apple.dt.Xcode/cache.db"))
 
-        let result = await f.scan(["Xcode"])
+        let result = await f.scan(["Xcode"], appleSignature: f.signedByApple(f.sys("/Applications/Xcode.app")))
         #expect(checked(result, in: f) == ["/Applications/Xcode.app", "~/Library/Caches/com.apple.dt.Xcode",
                                            "~/Library/Preferences/com.apple.dt.Xcode.plist"])
+    }
+
+    /// Without Apple's signature an "Xcode.app" is anybody's, and the real check is never skipped,
+    /// not even on a fixture: the data named after Apple's identifier stays guarded.
+    @Test func anUnsignedAppleAppDoesNotLiftTheGuard() async throws {
+        let f = try Fixture()
+        try f.bundle(f.sys("/Applications/Xcode.app"), identifier: "com.apple.dt.Xcode")
+        let prefs = try f.file(f.user("Library/Preferences/com.apple.dt.Xcode.plist"))
+
+        let result = await f.scan(["Xcode"])
+        let item = try #require(result.item(prefs))
+        #expect(item.relevance == .medium)
+        #expect(item.reasons.contains(.partOfMacOS))
+        #expect(!CodeSignature.isApplesOwnApp(atPath: f.sys("/Applications/Xcode.app"), identifier: "com.apple.dt.xcode"))
+    }
+
+    /// A1-02 of the audit: "Notes.app" with Apple's identifier, made in ~/Applications, switched the
+    /// guard on the real notes off. Neither that copy nor one in /Applications without Apple's
+    /// signature does now, and a vouched-for app names only its own data, part by whole part.
+    @Test func aFakeAppleAppDoesNotUnlockBuiltInData() async throws {
+        let f = try Fixture()
+        try f.bundle(f.user("Applications/Notes.app"), identifier: "com.apple.Notes")
+        let group = f.user("Library/Group Containers/group.com.apple.notes")
+        try f.file(group + "/NoteStore.sqlite")
+        let prefs = try f.file(f.user("Library/Preferences/com.apple.Notes.plist"))
+        // Even vouched for, ~/Applications is not where Apple installs its apps.
+        let result = await f.scan(["Notes"], appleSignature: f.signedByApple(f.user("Applications/Notes.app")))
+        for path in [group, prefs] {
+            let item = try #require(result.item(path), "\(f.environment.display(path))")
+            #expect(item.relevance == .medium)
+            #expect(item.reasons.contains(.partOfMacOS))
+        }
+
+        let g = try Fixture()
+        try g.bundle(g.sys("/Applications/Notes.app"), identifier: "com.apple.Notes")
+        let otherPrefs = try g.file(g.user("Library/Preferences/com.apple.Notes.plist"))
+        // Starts with "Notes" and holds "com.apple.notes" as text, but as part of "notesfoo".
+        let lookAlike = try g.file(g.user("Library/Preferences/Notes.com.apple.Notesfoo.plist"))
+        // In /Applications but unsigned: still guarded.
+        let unsigned = await g.scan(["Notes"])
+        #expect(unsigned.relevance(otherPrefs) == .medium)
+        // Vouched for: its own settings are its leftovers, "com.apple.Notesfoo" is not one of them.
+        let signed = await g.scan(["Notes"], appleSignature: g.signedByApple(g.sys("/Applications/Notes.app")))
+        #expect(signed.relevance(otherPrefs) == .high)
+        let other = try #require(signed.item(lookAlike))
+        #expect(other.relevance == .medium)
+        #expect(other.reasons.contains(.partOfMacOS))
+        #expect(BundleInspector.name("group.com.apple.notes", carries: "com.apple.notes"))
+        #expect(!BundleInspector.name("com.apple.notesfoo.plist", carries: "com.apple.notes"))
     }
 
     @Test func whatTheSystemForbidsRemovingIsRecognised() {
@@ -90,9 +140,16 @@ import Testing
         #expect(!Assembler.isGuardedBySystem(info))
         info.st_flags = UInt32(UF_IMMUTABLE)   // the user's own lock is not the system's
         #expect(!Assembler.isGuardedBySystem(info))
+        info.st_flags = UInt32(UF_APPEND)
+        #expect(!Assembler.isGuardedBySystem(info))
         info.st_flags = UInt32(SF_NOUNLINK)
         #expect(Assembler.isGuardedBySystem(info))
         info.st_flags = UInt32(SF_RESTRICTED) | UInt32(UF_HIDDEN)
+        #expect(Assembler.isGuardedBySystem(info))
+        // Locks only root can set: "schg" and "sappnd".
+        info.st_flags = UInt32(SF_IMMUTABLE)
+        #expect(Assembler.isGuardedBySystem(info))
+        info.st_flags = UInt32(SF_APPEND)
         #expect(Assembler.isGuardedBySystem(info))
     }
 

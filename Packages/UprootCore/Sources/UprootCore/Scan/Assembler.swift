@@ -15,6 +15,8 @@ struct Assembler {
     private var owningPaths = Set<String>()
     /// Folders that hold found items without being one themselves: vendor folders, package folders.
     private var containerPaths = Set<String>()
+    /// Items that are never promoted for what they hold: the user's own and macOS's own.
+    private var unpromotablePaths = Set<String>()
 
     init(environment: ScanEnvironment, resolver: PlacementResolver, terms: TermSet, fileSearch: Bool = false,
          removableAppleIdentifiers: [String] = []) {
@@ -94,10 +96,12 @@ struct Assembler {
         let name = (hit.path as NSString).lastPathComponent
         // Apps built into macOS cannot be uninstalled, and what they keep is the user's own:
         // a search for "Notes" must not come back with the notes ticked for removal.
-        if relevance == .high, belongsToMacOS(name: name, info: info) {
+        let isMacOS = belongsToMacOS(name: name, info: info)
+        if relevance == .high, isMacOS {
             relevance = .medium
             reasons.append(.partOfMacOS)
         }
+        if isMacOS || placement.personal { unpromotablePaths.insert(hit.path) }
         items[hit.path] = FoundItem(
             id: hit.path, kind: kind, path: hit.path, name: name, category: placement.category,
             relevance: relevance, reasons: reasons,
@@ -121,7 +125,8 @@ struct Assembler {
         let lowered = name.lowercased()
         // ".GlobalPreferences.plist" holds the settings shared by every app.
         guard Self.carriesAppleIdentifier(lowered) || lowered.hasPrefix(".globalpreferences") else { return false }
-        return !removableApple.contains { lowered.hasPrefix($0) || lowered.contains("." + $0) }
+        // Whole parts of the name only: Xcode's "com.apple.dt.xcode" is not "com.apple.dt.xcodeserver".
+        return !removableApple.contains { BundleInspector.name(lowered, carries: $0) }
     }
 
     /// True for names such as "com.apple.Notes.plist" and "group.com.apple.notes".
@@ -133,8 +138,10 @@ struct Assembler {
     /// macOS marks what must stay: "restricted" for what system integrity protection covers,
     /// "sunlnk" for folders such as /Library/Preferences/SystemConfiguration. Not even root may
     /// remove these, and trying would still empty a folder before failing on the folder itself.
+    /// "schg" and "sappnd" are locks only root can set: an administrator meant the item to stay,
+    /// and a removal would have to lift the lock first.
     static func isGuardedBySystem(_ info: stat) -> Bool {
-        info.st_flags & UInt32(SF_RESTRICTED | SF_NOUNLINK) != 0
+        info.st_flags & UInt32(SF_RESTRICTED | SF_NOUNLINK | SF_IMMUTABLE | SF_APPEND) != 0
     }
 
     mutating func finish() -> [FoundItem] {
@@ -154,7 +161,9 @@ struct Assembler {
             guard var item = items[path] else { continue }
             let foundInside = items.values.contains { $0.relevance == .high && $0.isOnDisk && $0.path.hasPrefix(path + "/") }
             let coverage = coverage(of: path)
-            if foundInside && coverage.complete {
+            // What a folder holds does not make the user's own folder, or one of macOS's, a leftover.
+            let promotable = !unpromotablePaths.contains(path) && !item.reasons.contains(.partOfMacOS)
+            if foundInside && coverage.complete && promotable {
                 if item.relevance != .high {
                     item.relevance = .high
                     item.reasons.append(.holdsOnlyFoundItems)

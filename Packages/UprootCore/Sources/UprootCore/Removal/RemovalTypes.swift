@@ -17,6 +17,11 @@ public enum RemovalFailure: Sendable, Codable, Hashable {
     /// A folder macOS or many programs rely on, such as ~/Library/Preferences, or something the
     /// system has marked as not to be removed. The remover does not touch these.
     case protectedLocation
+    /// The folder the item was in was replaced, for example by a link, while the password prompt
+    /// was open. Root removes nothing then: it might be somewhere else entirely by now.
+    case locationChanged
+    /// The process was sent SIGKILL and is running all the same.
+    case stillRunning
     /// The system or a tool gave this explanation.
     case message(String)
 }
@@ -45,12 +50,43 @@ public struct RemovalOutcome: Sendable, Codable, Identifiable, Hashable {
     public var status: Status
     public var usedAdmin: Bool
     public var size: Int64?
+    /// For an item moved to the Trash: which file there it became. "Put Back" moves that file
+    /// and no other, whatever the journal has come to say since. Nil in journals written before
+    /// this was recorded, and for everything that did not go to the Trash.
+    public var trashStamp: TrashStamp?
 
     public var succeeded: Bool {
         switch status {
         case .trashed, .deleted, .terminated, .ejected, .forgotten, .alreadyGone: true
         case .failed, .cancelled, .reappeared: false
         }
+    }
+}
+
+/// Says which file a path names: the volume, the file's number on it and when it was created.
+/// A file put in another's place under the same name has a different stamp.
+public struct TrashStamp: Sendable, Codable, Hashable {
+    public var device: Int64
+    public var inode: UInt64
+    /// Creation time in nanoseconds since 1970, so that a reused file number does not pass.
+    public var created: Int64
+
+    public init(device: Int64, inode: UInt64, created: Int64) {
+        self.device = device
+        self.inode = inode
+        self.created = created
+    }
+
+    /// The stamp of what is at `path` itself, not following a link; nil when nothing is there.
+    public init?(path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        self.init(info)
+    }
+
+    init(_ info: stat) {
+        self.init(device: Int64(info.st_dev), inode: UInt64(info.st_ino),
+                  created: Int64(info.st_birthtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_birthtimespec.tv_nsec))
     }
 }
 

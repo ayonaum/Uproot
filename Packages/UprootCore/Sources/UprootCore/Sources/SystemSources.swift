@@ -50,6 +50,8 @@ struct RunningProcess: Sendable {
     var pid: pid_t
     var executablePath: String
     var uid: uid_t
+    /// When the process began, in microseconds since 1970; see `Processes.startTime(of:)`.
+    var started: UInt64?
     var name: String { (executablePath as NSString).lastPathComponent }
 }
 
@@ -65,10 +67,9 @@ enum Processes {
         var result: [RunningProcess] = []
         for pid in pids.prefix(filled) where pid > 0 && pid != own {
             guard let path = executablePath(of: pid) else { continue }
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            let uid: uid_t = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info.pbi_uid : UInt32.max
-            result.append(RunningProcess(pid: pid, executablePath: path, uid: uid))
+            let info = bsdInfo(of: pid)
+            result.append(RunningProcess(pid: pid, executablePath: path, uid: info?.pbi_uid ?? UInt32.max,
+                                         started: info.map(startTime)))
         }
         return result
     }
@@ -78,6 +79,22 @@ enum Processes {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
         return String(nullTerminated: buffer)
+    }
+
+    /// When a process began, in microseconds since 1970, or nil when there is no such process.
+    /// A number taken over by a new process comes with a new start time.
+    static func startTime(of pid: pid_t) -> UInt64? {
+        bsdInfo(of: pid).map(startTime)
+    }
+
+    private static func startTime(_ info: proc_bsdinfo) -> UInt64 {
+        info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    }
+
+    private static func bsdInfo(of pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
     }
 
     /// True for launchd and for anything running out of the system's own folders.

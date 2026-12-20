@@ -84,7 +84,9 @@ public enum ItemDetail: Sendable, Hashable, Codable {
     case none
     case bundle(identifier: String?, version: String?)
     case receipt(packageID: String, version: String?, installed: Date?)
-    case process(pid: Int32, ownedByCurrentUser: Bool)
+    /// `started`: when the process began, in microseconds since 1970; process numbers are
+    /// reused, the pair of number and start time is not. Nil when it could not be read.
+    case process(pid: Int32, ownedByCurrentUser: Bool, started: UInt64?)
     case volume(imagePath: String?)
     case launchJob(label: String, isSystemDomain: Bool)
 }

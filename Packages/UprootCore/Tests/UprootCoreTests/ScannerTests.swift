@@ -167,18 +167,40 @@ import Testing
 
     // MARK: Things found through something other than their name
 
+    /// "com.microsoft.VSCode" does not spell "Visual Studio Code", so nothing but the bundle ties
+    /// it to the product, and a forged bundle could carry any identifier: what it finds is shown
+    /// for the user to tick, not ticked.
     @Test func bundleIdentifierFindsDifferentlyNamedFiles() async throws {
         let f = try Fixture()
         try f.bundle(f.sys("/Applications/Visual Studio Code.app"), identifier: "com.microsoft.VSCode")
         try f.file(f.user("Library/Preferences/com.microsoft.VSCode.plist"))
         try f.file(f.user("Library/Caches/com.microsoft.VSCode.ShipIt/state.json"))
         try f.file(f.user("Library/Preferences/com.microsoft.Word.plist"))
+        try f.file(f.user("Library/Preferences/com.microsoft.VSCodeInsiders.plist"))
 
         let result = await f.scan(["Visual Studio Code"])
         #expect(result.identifiers == ["com.microsoft.VSCode"])
-        #expect(result.relevance(f.user("Library/Preferences/com.microsoft.VSCode.plist")) == .high)
-        #expect(result.relevance(f.user("Library/Caches/com.microsoft.VSCode.ShipIt")) == .high)
+        let prefs = try #require(result.item(f.user("Library/Preferences/com.microsoft.VSCode.plist")))
+        #expect(prefs.relevance == .medium)
+        #expect(prefs.reasons.contains(.bundleIdentifier(id: "com.microsoft.VSCode")))
+        #expect(result.relevance(f.user("Library/Caches/com.microsoft.VSCode.ShipIt")) == .medium)
         #expect(result.item(f.user("Library/Preferences/com.microsoft.Word.plist")) == nil)
+        // Another identifier that merely starts with the same letters is another program.
+        #expect(result.item(f.user("Library/Preferences/com.microsoft.VSCodeInsiders.plist")) == nil)
+        #expect(ResultBoard(items: result.items).checked == [f.sys("/Applications/Visual Studio Code.app")])
+    }
+
+    /// When the identifier names the product, as "us.zoom.xos" names Zoom, what it finds is the product's.
+    @Test func bundleIdentifierThatNamesTheProductIsTrusted() async throws {
+        let f = try Fixture()
+        try f.bundle(f.sys("/Applications/Gizmo.app"), identifier: "dev.example.gizmo")
+        try f.file(f.user("Library/Caches/dev.example.gizmo.ShipIt/state.json"))
+        try f.file(f.user("Library/Containers/dev.example.gizmo/Data/x"))
+
+        let result = await f.scan(["Gizmo"])
+        #expect(result.identifiers == ["dev.example.gizmo"])
+        #expect(result.relevance(f.user("Library/Caches/dev.example.gizmo.ShipIt")) == .high)
+        #expect(result.relevance(f.user("Library/Containers/dev.example.gizmo")) == .high)
     }
 
     @Test func launchJobAndCommandLineLinkFollowTheApp() async throws {

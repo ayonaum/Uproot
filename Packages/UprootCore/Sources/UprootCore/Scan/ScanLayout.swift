@@ -46,7 +46,8 @@ struct ScanLayout: Sendable {
     ]
 
     /// Where macOS and its built-in apps keep the user's mail, messages, bookmarks and the like.
-    /// The scan stays out of these folders, and they are never offered for removal.
+    /// The scan stays out of these folders, and neither they nor anything in them is ever
+    /// offered for removal.
     static func systemData(environment env: ScanEnvironment) -> [String] {
         let library = env.home + "/Library"
         return [
@@ -69,8 +70,38 @@ struct ScanLayout: Sendable {
             env.sys("/Library/Preferences/SystemConfiguration"),
             env.sys("/Library/Preferences/OpenDirectory"),
             env.sys("/Library/Preferences/Audio"),
-        ]
+        ] + userAppleFolders.map { library + "/" + $0 }
+            + userAppleSupportFolders.map { library + "/Application Support/" + $0 }
+            + systemAppleFolders.map { env.sys("/Library/" + $0) }
+            + systemAppleSupportFolders.map { env.sys("/Library/Application Support/" + $0) }
     }
+
+    /// Folders of ~/Library that only macOS and its built-in apps write to. Their names are plain
+    /// words ("Photos", "Weather", "Shortcuts"), so a program of the same name would otherwise
+    /// have them offered as its own.
+    static let userAppleFolders = [
+        "Accessibility", "AppleMediaServices", "Assistant", "Assistants", "CallServices", "ContainerManager",
+        "Contacts", "CoreFollowUp", "DataDeliveryServices", "DoNotDisturb", "DuetExpertCenter", "FileProvider",
+        "Finance", "FinanceBackup", "FrontBoard", "GameKit", "GroupContainersAlias", "HomeKit", "IdentityServices",
+        "IntelligencePlatform", "Intents", "KeyboardServices", "LanguageModeling", "LockdownMode", "News", "Passes",
+        "PersonalizationPortrait", "Photos", "PrivateCloudCompute", "Reminders", "ResponseKit", "SafariSafeBrowsing",
+        "Sharing", "Shortcuts", "StatusKit", "Suggestions", "Translation", "Trial", "UnifiedAssetFramework",
+        "Weather", "homeenergyd", "studentd",
+    ]
+    /// The same in ~/Library/Application Support.
+    static let userAppleSupportFolders = [
+        "Animoji", "App Store", "CallHistoryDB", "CallHistoryTransactions", "ConfigurationProfiles", "ControlCenter",
+        "DifferentialPrivacy", "DiskImages", "Dock", "FaceTime", "FamilySettings", "FileProvider", "iCloud",
+        "Knowledge", "SyncServices",
+    ]
+    /// Folders of /Library that only macOS writes to: Bluetooth pairings, the template of every
+    /// new account, the kernel's extension collections.
+    static let systemAppleFolders = [
+        "AppStore", "Bluetooth", "CoreAnalytics", "InstallerSandboxes", "KernelCollections",
+        "StagedDriverExtensions", "StagedExtensions", "SystemMigration", "Trial", "User Pictures", "User Template",
+    ]
+    /// The same in /Library/Application Support.
+    static let systemAppleSupportFolders = ["Apple", "App Store", "BTServer", "livefsd"]
 
     /// File types that are downloads of software rather than the user's own work.
     static let installerExtensions: Set<String> = [

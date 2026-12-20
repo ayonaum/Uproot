@@ -1,8 +1,10 @@
 #!/bin/sh
 # Builds a small fake Mac in a folder, for trying Uproot without touching the real disk:
 #
-#   Tools/make-fixture.sh /tmp/uproot-playground
-#   open Uproot.app --args --fixture /tmp/uproot-playground --name Terrain --name "Terrain FX" --vendor "Waves Crate" --scan
+#   FX="$(mktemp -d)/fx"; Tools/make-fixture.sh "$FX"
+#   open Uproot.app --args --fixture "$FX" --name Terrain --name "Terrain FX" --vendor "Waves Crate" --scan
+#
+# The finished tree carries a ".uproot-fixture" marker; the app takes no folder without it.
 #
 # The tree reproduces the clean-ups in "Terminal log.md": the Terrain plug-in with its
 # vendor folders, and Safe Exam Browser inside a CrossOver bottle, along with the
@@ -11,10 +13,20 @@
 set -eu
 [ $# -eq 1 ] || { echo "usage: $0 <empty folder>" >&2; exit 2; }
 ROOT=$1
-[ ! -e "$ROOT" ] || [ -z "$(ls -A "$ROOT" 2>/dev/null)" ] || { echo "$ROOT is not empty" >&2; exit 1; }
-# The app takes the fixture by its full path; print that, whatever was typed here.
+[ -n "$ROOT" ] || { echo "missing fixture folder" >&2; exit 2; }
+case "$ROOT" in
+    /*) ;;
+    *) ROOT="$PWD/$ROOT" ;;
+esac
+while [ "$ROOT" != / ] && [ "${ROOT%/}" != "$ROOT" ]; do ROOT=${ROOT%/}; done
+[ ! -L "$ROOT" ] || { echo "$ROOT is a symbolic link" >&2; exit 1; }
 mkdir -p "$ROOT"
-ROOT=$(cd "$ROOT" && pwd -P)
+cd -P "$ROOT"
+ROOT=$PWD
+# A failed listing is not an empty folder. Quote control characters so even a name
+# consisting of a single newline survives command substitution.
+contents=$(LC_ALL=C /bin/ls -Aq .) || { echo "cannot read $ROOT" >&2; exit 1; }
+[ -z "$contents" ] || { echo "$ROOT is not empty" >&2; exit 1; }
 
 HOME_DIR="$ROOT/Users/tester"
 mkdir -p "$ROOT/Applications" "$ROOT/Library" "$ROOT/Users/Shared" "$ROOT/usr/local/bin" "$ROOT/opt" \
@@ -110,4 +122,7 @@ file "$ROOT/Library/Arturia/Shared/images/designers/Hugo Sebastian.jpg" 30
 file "$ROOT/Library/Arturia/Shared/images/designers/Seb Rochard.jpg" 30
 file "$ROOT/Library/Arturia/Samples/Rev SPRING-636/Kicks/TkSEb_SG_IRGibbsLastTank_1908.rev" 60
 
+# Only a completed tree is ready for an unattended removal.
+set -C
+: > "$ROOT/.uproot-fixture"
 echo "Fixture ready: $ROOT"

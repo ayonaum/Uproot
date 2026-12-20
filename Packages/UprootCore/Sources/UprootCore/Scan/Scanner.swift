@@ -46,14 +46,22 @@ public struct ScanResult: Sendable {
 /// Finds everything on the machine that belongs to a program.
 public struct Scanner: Sendable {
     public let environment: ScanEnvironment
+    /// Tells Apple's own downloadable apps from copies; see `AppleSignatureCheck`.
+    let appleSignature: AppleSignatureCheck
 
     public init(environment: ScanEnvironment = .current) {
+        self.init(environment: environment, appleSignature: CodeSignature.isApplesOwnApp)
+    }
+
+    /// For tests: the apps of a fixture cannot carry Apple's signature, so a test says which do.
+    init(environment: ScanEnvironment, appleSignature: @escaping AppleSignatureCheck) {
         self.environment = environment
+        self.appleSignature = appleSignature
     }
 
     /// Runs a scan off the calling task. Cancelling the task stops the scan and returns what was found so far.
     public func scan(_ query: SearchQuery, progress: (@Sendable (ScanProgress) -> Void)? = nil) async -> ScanResult {
-        let run = ScanRun(query: query, environment: environment, progress: progress)
+        let run = ScanRun(query: query, environment: environment, appleSignature: appleSignature, progress: progress)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 Thread.detachNewThread {
@@ -78,12 +86,15 @@ final class ScanRun: @unchecked Sendable {
 
     private let query: SearchQuery
     private let env: ScanEnvironment
+    private let appleSignature: AppleSignatureCheck
     private let progress: (@Sendable (ScanProgress) -> Void)?
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
 
-    init(query: SearchQuery, environment: ScanEnvironment, progress: (@Sendable (ScanProgress) -> Void)?) {
+    init(query: SearchQuery, environment: ScanEnvironment, appleSignature: @escaping AppleSignatureCheck,
+         progress: (@Sendable (ScanProgress) -> Void)?) {
         self.query = query
         self.env = environment
+        self.appleSignature = appleSignature
         self.progress = progress
     }
 
@@ -139,27 +150,33 @@ final class ScanRun: @unchecked Sendable {
         if !isCancelled {
             // 2. Bundle identifiers of the found programs, looked up where macOS files things by identifier.
             setStage(.identifiers)
-            identifiers = BundleInspector.identifiers(of: Array(hits.values))
-            let identifierTerms = identifiers.compactMap { SearchTerm($0, role: .identifier) }
-            if !identifierTerms.isEmpty {
-                lookUp(identifierTerms, collector: collector, into: &hits)
+            let found = BundleInspector.identifiers(of: Array(hits.values), resolver: resolver, products: terms.products)
+            identifiers = found.map(\.identifier)
+            let trustedTerms = found.filter(\.namesProduct).compactMap { SearchTerm($0.identifier, role: .identifier) }
+            let otherTerms = found.filter { !$0.namesProduct }.compactMap { SearchTerm($0.identifier, role: .identifier) }
+            if !found.isEmpty {
+                lookUp(trusted: trustedTerms, other: otherTerms, layout: layout, resolver: resolver,
+                       collector: collector, into: &hits)
             }
 
-            // 3. Installer receipts and what their packages put on disk.
+            // 3. Installer receipts and what their packages put on disk. An identifier that does not
+            // name the product vouches for nothing here: not a package, not a launch job.
             setStage(.packages)
-            let allTerms = TermSet(products: terms.products + identifierTerms, vendors: terms.vendors)
+            let allTerms = TermSet(products: terms.products + trustedTerms, vendors: terms.vendors)
+            let removableApple = BundleInspector.removableAppleIdentifiers(of: Array(hits.values), environment: env,
+                                                                           isSignedByApple: appleSignature)
             var assembler = Assembler(environment: env, resolver: resolver, terms: allTerms,
-                                      removableAppleIdentifiers: BundleInspector.removableAppleIdentifiers(of: Array(hits.values)))
+                                      removableAppleIdentifiers: removableApple)
             let receiptItems = scanReceipts(terms: allTerms, resolver: resolver, collector: collector, hits: &hits)
 
             // 4. Items for everything matched by name, then what hangs off them.
             setStage(.services)
             assembler.add(hits: hits)
             assembler.add(items: receiptItems)
-            addLaunchJobs(to: &assembler, identifiers: identifiers, collector: collector)
+            addLaunchJobs(to: &assembler, identifiers: trustedTerms.map(\.text), collector: collector)
             addLinks(to: &assembler, collector: collector)
             addVolumes(volumes, terms: terms, to: &assembler, collector: collector)
-            if env.systemRoot.isEmpty { addProcesses(terms: terms, to: &assembler) }
+            if env.systemRoot.isEmpty { addProcesses(terms: terms, to: &assembler, collector: collector) }
 
             setStage(.finishing)
             let items = assembler.finish()
@@ -215,8 +232,11 @@ final class ScanRun: @unchecked Sendable {
     // MARK: Identifiers
 
     /// Reads the folders macOS keys by bundle identifier and keeps entries named after a found bundle.
-    private func lookUp(_ identifierTerms: [SearchTerm], collector: HitCollector, into hits: inout [String: RawHit]) {
-        let terms = TermSet(products: identifierTerms, vendors: [])
+    ///
+    /// `trusted` identifiers name the product; what they find is judged like any match. What the
+    /// `other` identifiers find is shown but never preselected, and never replaces a name match.
+    private func lookUp(trusted: [SearchTerm], other: [SearchTerm], layout: ScanLayout, resolver: PlacementResolver,
+                        collector: HitCollector, into hits: inout [String: RawHit]) {
         var folders: [String] = []
         for library in [env.home + "/Library", env.sys("/Library")] {
             for name in ["Preferences", "Preferences/ByHost", "Caches", "Application Support", "Saved Application State",
@@ -232,12 +252,20 @@ final class ScanRun: @unchecked Sendable {
         for folder in folders {
             guard let names = try? fileManager.contentsOfDirectory(atPath: folder) else { continue }
             for name in names {
-                guard let match = terms.evaluate(NameFolding.fold(name)).product, match.kind >= .word else { continue }
+                let folded = NameFolding.fold(name)
+                let trustedMatch = Self.identifierMatch(name, folded, among: trusted)
+                guard let match = trustedMatch ?? Self.identifierMatch(name, folded, among: other) else { continue }
                 let path = folder + "/" + name
                 if collector.isExcluded(path) { continue }
+                // The same guards as the walk: a standard folder, or one the scan stays out of, is
+                // nobody's leftover, whatever identifier its name happens to carry.
+                if resolver.isProtected(path) || layout.skippedNames.contains(name) || layout.skippedPaths.contains(path) {
+                    continue
+                }
                 if var existing = hits[path] {
                     // An identifier match says more than a name match; let it lead.
-                    if existing.evaluation.product.map({ $0.kind < match.kind || !$0.kind.isStrong }) ?? true {
+                    if trustedMatch != nil,
+                       existing.evaluation.product.map({ $0.kind < match.kind || !$0.kind.isStrong }) ?? true {
                         existing.evaluation.product = match
                         hits[path] = existing
                     }
@@ -248,9 +276,25 @@ final class ScanRun: @unchecked Sendable {
                 let type = Self.entryType(info)
                 hits[path] = RawHit(path: path, type: type,
                                     isBundle: type == .directory && Bundles.isBundle(name: name),
-                                    evaluation: NameEvaluation(product: match, vendor: nil))
+                                    evaluation: NameEvaluation(product: match, vendor: nil),
+                                    forcedRelevance: trustedMatch == nil ? .medium : nil)
             }
         }
+    }
+
+    /// The strongest match of a name with one of the identifiers: the name is the identifier,
+    /// perhaps with an extension ("com.vendor.app.plist"), or holds it whole between dots
+    /// ("group.com.vendor.app"). "com.vendor.app" does not find "com.vendor.appfoo", and "co.m"
+    /// does not find "com.anything".
+    private static func identifierMatch(_ name: String, _ folded: FoldedName, among terms: [SearchTerm]) -> TermMatch? {
+        var best: TermMatch?
+        for term in terms {
+            guard let match = TermMatcher.match(term, in: folded), match.kind >= .identifier,
+                  BundleInspector.name(name, carries: term.text) else { continue }
+            if let current = best, current.kind >= match.kind { continue }
+            best = match
+        }
+        return best
     }
 
     // MARK: Receipts
@@ -372,10 +416,11 @@ final class ScanRun: @unchecked Sendable {
     }
 
     /// Processes running out of something found, or named exactly like the product.
-    private func addProcesses(terms: TermSet, to assembler: inout Assembler) {
+    private func addProcesses(terms: TermSet, to assembler: inout Assembler, collector: HitCollector) {
         // What macOS itself runs is not a leftover, whatever it is called: stopping "WindowServer"
-        // or "loginwindow" would end the session.
-        for process in Processes.all() where !Processes.isPartOfMacOS(process) {
+        // or "loginwindow" would end the session. A program the user excluded by a word of its
+        // path is not stopped either, or excluding "Helper" would still kill the helper.
+        for process in Processes.all() where !Processes.isPartOfMacOS(process) && !collector.isExcluded(process.executablePath) {
             var reason: MatchReason?
             if let item = assembler.trustedItem(containing: process.executablePath) {
                 reason = .runsFrom(path: item.path)
@@ -387,7 +432,8 @@ final class ScanRun: @unchecked Sendable {
                                           name: process.name, category: .processes, relevance: .high, reasons: [reason],
                                           locationTitle: env.display((process.executablePath as NSString).deletingLastPathComponent),
                                           needsAdmin: process.uid != env.uid,
-                                          detail: .process(pid: process.pid, ownedByCurrentUser: process.uid == env.uid)))
+                                          detail: .process(pid: process.pid, ownedByCurrentUser: process.uid == env.uid,
+                                                            started: process.started)))
         }
     }
 

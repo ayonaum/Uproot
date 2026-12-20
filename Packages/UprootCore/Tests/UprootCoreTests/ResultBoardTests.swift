@@ -21,6 +21,20 @@ import Testing
         ])
     }
 
+    /// Two sources can report the same id with different levels of confidence.
+    @Test func duplicateIDsKeepOnlyTheFirstItemAndItsCheckState() {
+        let first = item("/maybe", relevance: .medium, size: 50)
+        var board = ResultBoard(items: [first, item(first.id, relevance: .high)])
+        #expect(board.items == [first])
+        #expect(board.item(first.id) == first)
+        #expect(board.state(of: first.id) == .off)
+        board.toggle(first.id)
+        #expect(board.selection == [first])
+        #expect(board.checkedRowCount == 1)
+        board.toggle(first.id)
+        #expect(board.selection.isEmpty)
+    }
+
     @Test func sureItemsStartChecked() {
         let board = board()
         #expect(board.checked == ["/vendor", "/prefs.plist"])

@@ -34,14 +34,23 @@ cp -R "$PRODUCT" dist/Uproot.app
 # codesign call below asks for the runtime itself. Without it any program could load its own
 # code into Uproot and borrow its Full Disk Access.
 if [ "${1:-}" != "--adhoc" ]; then
-    IDENTITY=$(security find-identity -v -p codesigning | awk '/Apple Development|Developer ID Application/ { print $2; exit }')
-    if [ -n "$IDENTITY" ]; then
-        if codesign --force --options runtime --sign "$IDENTITY" --timestamp=none dist/Uproot.app; then
-            echo "signed with certificate $IDENTITY"
-        else
-            echo "could not sign with $IDENTITY; keeping the ad-hoc signature" >&2
-            codesign --force --options runtime --sign - dist/Uproot.app
+    if ! IDENTITIES=$(security find-identity -v -p codesigning); then
+        echo "build failed: could not read signing identities from the keychain" >&2
+        exit 1
+    fi
+    CERTIFICATE=$(printf '%s\n' "$IDENTITIES" | awk '/Apple Development|Developer ID Application/ { print; exit }')
+    if [ -n "$CERTIFICATE" ]; then
+        IDENTITY=$(printf '%s\n' "$CERTIFICATE" | awk '{ print $2 }')
+        # Notarization requires a secure timestamp on a Developer ID signature.
+        case "$CERTIFICATE" in
+            *"Developer ID Application"*) TIMESTAMP=--timestamp ;;
+            *) TIMESTAMP=--timestamp=none ;;
+        esac
+        if ! codesign --force --options runtime --sign "$IDENTITY" "$TIMESTAMP" dist/Uproot.app; then
+            echo "build failed: could not sign dist/Uproot.app with certificate $IDENTITY" >&2
+            exit 1
         fi
+        echo "signed with certificate $IDENTITY"
     else
         echo "no development certificate in the keychain; the app is signed ad hoc"
     fi
