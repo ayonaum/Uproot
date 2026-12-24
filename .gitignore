@@ -1,0 +1,18 @@
+build/
+dist/
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+.venv/
+.claude/
+Terminal log.md
+temp_dmg/
+CLAUDE.md
+AGENTS.md
+SPEC.md
+VULNERABILITY_AUDIT_PLAN.md
+FIX_REPORT.md
+SECURITY_REPORT.md
+security-audit/.gitignore
