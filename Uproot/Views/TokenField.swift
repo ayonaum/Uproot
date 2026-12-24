@@ -1,4 +1,5 @@
 import SwiftUI
+import UprootCore
 
 /// A text field that turns what is typed into removable tokens.
 /// A comma finishes a token; Return finishes it and submits.
@@ -23,12 +24,12 @@ struct TokenField: View {
                 .frame(height: 22)
                 .focused($isFocused)
                 .onSubmit {
-                    AppModel.commit(&draft, into: &tokens)
+                    TokenInput.commit(&draft, into: &tokens)
                     onSubmit()
                 }
                 .onChange(of: draft) { _, text in
                     if text.contains(where: { ",;\n".contains($0) }) {
-                        AppModel.commit(&draft, into: &tokens)
+                        TokenInput.commit(&draft, into: &tokens)
                     }
                 }
                 .onKeyPress(.delete) {
@@ -50,7 +51,7 @@ struct TokenField: View {
         .contentShape(Rectangle())
         .onTapGesture { isFocused = true }
         .onChange(of: isFocused) { _, focused in
-            if !focused { AppModel.commit(&draft, into: &tokens) }
+            if !focused { TokenInput.commit(&draft, into: &tokens) }
         }
         .animation(.easeOut(duration: 0.15), value: tokens)
     }

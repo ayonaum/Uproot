@@ -108,7 +108,10 @@ struct PrivilegedScript: Sendable {
             "  if [ -z \"$3\" ] || [ \"$(started \"$2\")\" != \"$3\" ]; then note \"$1\" GONE; return; fi",
             "  kill -TERM \"$2\" 2>/dev/null; n=0",
             "  while [ \"$(started \"$2\")\" = \"$3\" ] && [ $n -lt 20 ]; do sleep 0.1; n=$((n+1)); done",
-            "  if [ \"$(started \"$2\")\" = \"$3\" ]; then kill -KILL \"$2\" 2>/dev/null; sleep 0.3; fi",
+            // After KILL the process is given up to 3 s to disappear: on a busy machine a fixed pause
+            // could call a process that is already dying ALIVE.
+            "  if [ \"$(started \"$2\")\" = \"$3\" ]; then kill -KILL \"$2\" 2>/dev/null; n=0;",
+            "    while [ \"$(started \"$2\")\" = \"$3\" ] && [ $n -lt 30 ]; do sleep 0.1; n=$((n+1)); done; fi",
             "  if [ \"$(started \"$2\")\" = \"$3\" ]; then note \"$1\" ALIVE; else ok \"$1\" ''; fi",
             "}",
         ]

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import UprootCore
 
@@ -22,6 +23,11 @@ private struct Declining: PrivilegeElevator {
 
     private func remover(_ f: Fixture, elevator: (any PrivilegeElevator)? = LocalShell()) -> Remover {
         Remover(environment: f.environment, elevator: elevator, settleDelay: .milliseconds(10))
+    }
+
+    private func mode(_ path: String) -> mode_t {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info.st_mode & 0o7777 : 0
     }
 
     @Test func permanentRemovalDeletesFilesAndFolders() async throws {
@@ -82,8 +88,12 @@ private struct Declining: PrivilegeElevator {
     @Test func aProcessIsStoppedOnlyWhileItIsStillTheProgramFound() async throws {
         // A fixture stops no processes at all, so this runs as on the real machine, against a
         // process of the test's own.
-        let machine = Remover(environment: ScanEnvironment(home: NSTemporaryDirectory()), elevator: nil,
+        var machine = Remover(environment: ScanEnvironment(home: NSTemporaryDirectory()), elevator: nil,
                               settleDelay: .milliseconds(10))
+        // The process is waited for until it is gone, however long a busy machine takes to deliver
+        // the signal. The remover's three seconds before SIGKILL are its patience with programs,
+        // not a promise about how fast the machine running the tests is.
+        machine.waiting.until = { _, isOver in await Remover.Waiting.clock.until(.seconds(60), isOver) }
         let sleeper = Process()
         sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
         sleeper.arguments = ["60"]
@@ -145,21 +155,168 @@ private struct Declining: PrivilegeElevator {
     @Test func itemsThatComeBackAreReported() async throws {
         let f = try Fixture()
         let path = try f.file(f.user("Library/Vendor/LicenceClock.txt"))
-        let remover = Remover(environment: f.environment, elevator: nil, settleDelay: .milliseconds(1500))
-        // Something still running writes the file back, as a loaded plug-in did in the terminal log.
-        // It does so once the file is gone, not after a fixed time: under the load of the other
-        // tests the removal may start later than any fixed delay, and the file would then be
-        // written before it was removed instead of after.
-        Task.detached {
-            let deadline = ContinuousClock.now + .seconds(10)
-            while Remover.exists(path), ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+        var remover = Remover(environment: f.environment, elevator: nil, settleDelay: .milliseconds(10))
+        // Something still running writes the file back while the remover waits to look again, as a
+        // loaded plug-in did in the terminal log. It does so in the remover's own pause, not after
+        // a time of its own: under the load of the other tests a writer on a clock could write the
+        // file before it was removed, or after the remover had already looked.
+        let goneDuringThePause = OSAllocatedUnfairLock(initialState: false)
+        remover.waiting.settle = { _ in
+            goneDuringThePause.withLock { $0 = !Remover.exists(path) }
             try? Data("back".utf8).write(to: URL(fileURLWithPath: path))
         }
         let report = await remover.remove([item(path)], mode: .permanent)
+        #expect(goneDuringThePause.withLock { $0 })
         #expect(report.outcomes.first?.status == .reappeared)
         #expect(report.problems.count == 1)
+    }
+
+    // MARK: Several at a time
+
+    /// Items finish in whatever order the threads get to them; the report still follows the list.
+    @Test func theReportFollowsTheListWhateverFinishesFirst() async throws {
+        let f = try Fixture()
+        var items: [FoundItem] = []
+        for index in 0..<300 {
+            let folder = f.user("Library/Application Support/Vendor/Part-\(index % 10)")
+            if index % 5 == 0 {
+                try f.file(folder + "/Bundle-\(index)/Contents/data.bin")
+                items.append(item(folder + "/Bundle-\(index)", kind: .folder))
+            } else {
+                items.append(item(try f.file(folder + "/file-\(index).bin")))
+            }
+        }
+        // A list in no order of the disk's: every seventh item, round and round.
+        let listed = (0..<items.count).map { items[($0 * 7) % items.count] }
+
+        let report = await remover(f, elevator: nil).remove(listed, mode: .permanent)
+        #expect(report.outcomes.map(\.id) == listed.map(\.id))
+        #expect(report.outcomes.allSatisfy { $0.status == .deleted })
+        #expect(listed.allSatisfy { !Remover.exists($0.path) })
+    }
+
+    /// Every plug-in has its "Info.plist", and every vendor folder its "Settings.json".
+    @Test func itemsWithOneNameInManyFoldersAllGoAndAreAllReported() async throws {
+        let f = try Fixture()
+        var paths: [String] = []
+        for index in 0..<30 {
+            let folder = f.user("Library/Vendor/Plug-In \(index)")
+            paths.append(try f.file(folder + "/Info.plist"))
+            paths.append(try f.file(folder + "/Settings.json"))
+        }
+        paths.append(try f.file(f.user("Library/Vendor/Other/Settings 2.json")))
+        paths.append(try f.file(f.user("Library/Vendor/Elsewhere/SETTINGS.json")))
+
+        let report = await remover(f, elevator: nil).remove(paths.map { item($0) }, mode: .permanent)
+        #expect(report.outcomes.map(\.id) == paths)
+        #expect(report.outcomes.allSatisfy { $0.status == .deleted })
+        #expect(paths.allSatisfy { !Remover.exists($0) })
+    }
+
+    /// Two items that could pick the same free name in the Trash, or one inside the other, never
+    /// go at the same time; everything else may.
+    @Test func itemsThatCouldMeetGoOneAfterTheOther() {
+        let paths = [
+            "/a/One/Plugin.vst3",
+            "/a/Two/plugin.VST3",          // the same name to APFS
+            "/a/Three/Plugin 2.vst3",      // the name the Trash may give the first one
+            "/a/Four",
+            "/a/Four/deep/file.txt",       // inside the one before
+            "/a/Five/Other.vst3",
+            "/a/Six/item-1.bin",           // a number of its own, not one the Trash added
+            "/a/Six/item-2.bin",
+        ]
+        let keys = paths.map {
+            Remover.ConflictKeys(RemovalTarget(parent: ($0 as NSString).deletingLastPathComponent,
+                                               name: ($0 as NSString).lastPathComponent))
+        }
+        let groups = Remover.conflictGroups(keys)
+        #expect(Set(groups.map(Set.init)) == [[0, 1, 2], [3, 4], [5], [6], [7]])
+        #expect(groups.allSatisfy { $0 == $0.sorted() })
+        #expect(groups.flatMap { $0 }.sorted() == Array(paths.indices))
+
+        #expect(Remover.trashNameKey("FabFilter Pro-Q 3.vst3") == "fabfilter pro-q.vst3")
+        #expect(Remover.trashNameKey("Plugin 10.31.20.vst3") == "plugin.vst3")
+        #expect(Remover.trashNameKey("Serum x64.vst3") == "serum x64.vst3")
+        #expect(Remover.trashNameKey("2.txt") == "2.txt")
+        // The Finder's time stamp on a name without an extension, and the other ways it is written.
+        #expect(Remover.trashNameKey("Plugin 10.31.20") == "plugin")
+        #expect(Remover.trashNameKey("Plugin 3.42.07 PM.vst3") == "plugin.vst3")
+        #expect(Remover.trashNameKey("Plugin 10-31-20.vst3") == "plugin.vst3")
+    }
+
+    /// Plain files go several at a time. A file the user locked, and files in a folder they made
+    /// read-only, need a lock or a mode lifted for a moment: they go afterwards, one at a time, so
+    /// that no folder is opened for one item and closed again while another is still at work in it.
+    @Test func plainAndLockedItemsAllGoAndFoldersGetTheirModesBack() async throws {
+        let f = try Fixture()
+        let open = f.user("Library/Vendor/Open")
+        let sealed = f.user("Library/Vendor/Sealed")
+        var paths: [String] = []
+        for index in 0..<40 {
+            paths.append(try f.file(open + "/part-\(index).bin"))
+            if index % 10 == 0 { paths.append(try f.file(sealed + "/sealed-\(index).json")) }
+        }
+        let locked = try f.file(open + "/Locked.json")
+        let lockedAndSealed = try f.file(sealed + "/Locked.plist")
+        paths.insert(locked, at: 7)
+        paths.insert(lockedAndSealed, at: 20)
+        chflags(locked, UInt32(UF_IMMUTABLE))
+        chflags(lockedAndSealed, UInt32(UF_IMMUTABLE))
+        chmod(sealed, 0o555)
+        defer {
+            chflags(locked, 0)
+            chflags(lockedAndSealed, 0)
+            chmod(sealed, 0o755)
+        }
+
+        // No elevator: all of this must go on the user's own rights.
+        let report = await remover(f, elevator: nil).remove(paths.map { item($0) }, mode: .permanent)
+        #expect(report.outcomes.map(\.id) == paths)
+        #expect(report.outcomes.allSatisfy { $0.status == .deleted && !$0.usedAdmin })
+        #expect(paths.allSatisfy { !Remover.exists($0) })
+        #expect(mode(sealed) == 0o555)
+        #expect(mode(open) == 0o755)
+    }
+
+    /// Several items go at once, yet the count shown only goes up and always names one of them.
+    @Test func progressOnlyGoesUpAndNamesWhatIsRemoved() async throws {
+        let f = try Fixture()
+        let paths = try (0..<200).map { try f.file(f.user("Library/Vendor/Part \($0 % 7)/file-\($0).bin")) }
+        let events = OSAllocatedUnfairLock(initialState: [RemovalProgress]())
+
+        let report = await remover(f, elevator: nil).remove(paths.map { item($0) }, mode: .permanent) { progress in
+            events.withLock { $0.append(progress) }
+        }
+        let seen = events.withLock { $0 }
+        let removing = seen.filter { $0.phase == .removing }
+        let names = Set(paths.map { ($0 as NSString).lastPathComponent })
+        #expect(report.outcomes.count == paths.count)
+        #expect(removing.count == paths.count)
+        #expect(removing.allSatisfy { names.contains($0.currentName) && $0.total == paths.count })
+        #expect(zip(seen, seen.dropFirst()).allSatisfy { $0.completed <= $1.completed })
+        #expect(seen.last == RemovalProgress(phase: .verifying, completed: paths.count, total: paths.count, currentName: ""))
+    }
+
+    /// The app asks for a removal from the main actor. Whatever the compiler's default for where
+    /// async functions run, the removal must not run there: the window would freeze.
+    @MainActor @Test func removalRunsOffTheMainThread() async throws {
+        let f = try Fixture()
+        let paths = try (0..<20).map { try f.file(f.user("Library/Vendor/Part/file-\($0).bin")) }
+        // No process has this number. A fixture refuses it anyway, but where the remover itself runs.
+        let process = FoundItem(id: "pid:none", kind: .process, path: "/nonexistent/Gone", name: "Gone",
+                                category: .processes, relevance: .high, reasons: [], locationTitle: "",
+                                detail: .process(pid: Int32.max, ownedByCurrentUser: true, started: nil))
+        let onMainThread = OSAllocatedUnfairLock(initialState: [Bool]())
+
+        let report = await remover(f, elevator: nil).remove([process] + paths.map { item($0) }, mode: .permanent) { _ in
+            let isMain = Thread.isMainThread
+            onMainThread.withLock { $0.append(isMain) }
+        }
+        #expect(report.outcomes.count == paths.count + 1)
+        let seen = onMainThread.withLock { $0 }
+        #expect(seen.count > paths.count)
+        #expect(!seen.contains(true))
     }
 
     // MARK: The privileged script
@@ -273,6 +430,25 @@ private struct Declining: PrivilegeElevator {
         #expect(outcome.usedAdmin)
         #expect(outcome.succeeded == false)
     }
+
+    /// A folder of the user's own that only root seemed able to empty, listed together with a file
+    /// inside it: once the folder is gone with the file, the file needs nobody's password.
+    @Test func anItemThatWentWithItsFolderAsksForNoPassword() async throws {
+        let f = try Fixture()
+        let folder = f.user("Library/Application Support/Locked")
+        let file = try f.file(folder + "/inside.txt")
+        chmod(folder, 0o555)
+        defer { chmod(folder, 0o755) }
+        let items = [folder, file].map { path in
+            FoundItem(id: path, kind: path == folder ? .folder : .file, path: path,
+                      name: (path as NSString).lastPathComponent, category: .appData, relevance: .high,
+                      reasons: [], locationTitle: "")
+        }
+        let report = await Remover(environment: f.environment, elevator: nil, settleDelay: .milliseconds(10))
+            .remove(items, mode: .permanent)
+        #expect(report.outcomes.map(\.status) == [.deleted, .alreadyGone])
+        #expect(!Remover.exists(folder))
+    }
 }
 
 @Suite struct HistoryTests {
@@ -306,20 +482,26 @@ private struct Declining: PrivilegeElevator {
             HistoryEntry(query: SearchQuery(products: [name]), report: RemovalReport(mode: .trash, date: Date(), outcomes: [outcome]))
         }
         store.append(entry("One"))
-        store.append(entry("Two"))
+        let two = entry("Two")
+        try #require(store.append(two))
+        // Each removal is a file of its own under history/.
+        let records = try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent("history"),
+                                                                  includingPropertiesForKeys: nil)
+        let record = try #require(records.first { $0.lastPathComponent.hasSuffix("-\(two.id.uuidString).json") })
 
         // The newest record now carries a status this build has never heard of, as one from a later version might.
-        var text = try String(contentsOf: url, encoding: .utf8)
+        var text = try String(contentsOf: record, encoding: .utf8)
         text.replaceSubrange(try #require(text.range(of: "\"deleted\"")), with: "\"vaporised\"")
-        try text.write(to: url, atomically: true, encoding: .utf8)
+        try text.write(to: record, atomically: true, encoding: .utf8)
         store.append(entry("Three"))
         #expect(store.entries().map(\.query.summary) == ["Three", "One"])
 
-        // A file that is no journal at all is set aside, not written over.
+        // A journal of the old single-file kind that is no list at all is set aside, not written
+        // over, and costs none of the records already kept one per file.
         try Data("{ not a list".utf8).write(to: url)
-        #expect(store.entries().isEmpty)
+        #expect(store.entries().map(\.query.summary) == ["Three", "One"])
         store.append(entry("Four"))
-        #expect(store.entries().map(\.query.summary) == ["Four"])
+        #expect(store.entries().map(\.query.summary) == ["Four", "Three", "One"])
         #expect(try String(contentsOf: url.appendingPathExtension("unreadable"), encoding: .utf8) == "{ not a list")
     }
 }

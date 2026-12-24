@@ -28,7 +28,8 @@ Hacerlo a mano supone varias búsquedas, leer rutas, decidir qué carpeta `terra
 - **Preselección prudente.** Solo se marcan los elementos de los que Uproot está seguro. Todo lo dudoso queda sin marcar y con una explicación. Las carpetas estándar de macOS y los datos de las apps integradas nunca se ofrecen, se formule como se formule la búsqueda; una carpeta directamente en `/Library` o `~/Library` solo se marca si la confirma un recibo del instalador o el identificador del programa, y lo encontrado solo por un identificador que no nombra el programa (`com.microsoft.VSCode` para «Visual Studio Code») se muestra sin marcar.
 - **Una sola petición de contraseña.** Todo lo que necesita permisos de administrador se reúne en un único script y se ejecuta una vez.
 - **Papelera por defecto.** Los elementos van a la Papelera, o se pueden borrar definitivamente si lo eliges. Cada arranque empieza con la Papelera.
-- **Verificación después de eliminar.** Uproot vuelve a buscar e indica qué queda.
+- **Verificación después de eliminar.** Uproot vuelve a mirar las carpetas de las que eliminó algo, en una fracción del tiempo de una búsqueda completa, e indica qué queda; un botón vuelve a buscar en todo el disco.
+- **Búsquedas repetidas rápidas.** Durante una sesión Uproot recuerda las carpetas que ya leyó y solo vuelve a leer las que cambiaron, así que una segunda búsqueda tarda una fracción de la primera.
 - **Diario de eliminaciones.** Cada operación queda registrada, y lo que está en la Papelera se puede devolver desde el diario, salvo lo movido con permisos de administrador, que hay que restaurar a mano desde la Papelera. Antes de devolver algo, Uproot comprueba que la Papelera aún guarda el mismo archivo que puso allí y que el lugar original no es una carpeta protegida.
 - **Sin acceso a la red.** La aplicación no se conecta a ningún sitio; todo ocurre en tu Mac.
 
@@ -83,7 +84,7 @@ En **Opciones** («Параметры») puedes:
 
 - excluir rutas que contengan ciertas palabras;
 - buscar dentro de los paquetes de otras aplicaciones y plugins (`.app`, `.vst3` y similares): tarda más, y casi todo lo encontrado será parte de otros programas;
-- revisar discos externos, no solo el disco de arranque.
+- revisar discos externos, no solo el disco de arranque. Los volúmenes de red no se revisan nunca, y un volumen que no responde en dos segundos se omite con un aviso.
 
 ## Cómo leer los resultados
 
@@ -131,7 +132,7 @@ flowchart LR
 5. **Elementos relacionados.** Servicios de inicio, enlaces de la línea de comandos, imágenes montadas, procesos, programas de CrossOver/Wine y entradas de la base de datos de FL Studio.
 6. **Puntuación y agrupación.** El veredicto depende de dos cosas: cuánto coincide el nombre y dónde está el elemento. Una coincidencia fuerte en un lugar de instalación se considera fiable. La misma coincidencia en lo profundo de los archivos de otro programa se muestra, pero sin marcar. Nunca se preselecciona nada de tus documentos personales.
 7. **Eliminación.** Todo lo que puede hacer el usuario actual se hace directamente. El resto se reúne en un único script de shell y se ejecuta con permisos de administrador, así que la contraseña se pide una sola vez. Primero se detienen los procesos, luego se expulsan los volúmenes, los archivos van a la Papelera o se borran y los recibos se olvidan. Los servicios se descargan con `launchctl bootout` una vez eliminado su plist, y un agente cuyo plist sigue en su sitio se vuelve a cargar; tras eliminar un Audio Unit se reinicia `AudioComponentRegistrar`. Root trabaja solo dentro de la carpeta que Uproot comprobó y se niega si esa carpeta se sustituyó mientras la petición de contraseña estaba abierta; nada de lo que mueve a la Papelera cambia de propietario. La petición de contraseña la muestra `osascript`, con el texto de Uproot.
-8. **Verificación.** Uproot vuelve a buscar e indica qué queda. Si algo reaparece, el programa o plugin sigue en ejecución, a menudo cargado en un DAW. Ciérralo y repite.
+8. **Verificación.** Uproot vuelve a mirar donde eliminó: las carpetas que contenían lo eliminado, identificadores, recibos, tareas de launchd y procesos, e indica qué queda; **Buscar de nuevo** («Искать ещё раз») recorre todo el disco. Si algo reaparece, el programa o plugin sigue en ejecución, a menudo cargado en un DAW. Ciérralo y repite.
 
 Las reglas de coincidencia están en [`RelevanceScorer.swift`](Packages/UprootCore/Sources/UprootCore/Classify/RelevanceScorer.swift), y la disposición estándar de carpetas de macOS en [`Placement.swift`](Packages/UprootCore/Sources/UprootCore/Classify/Placement.swift).
 
@@ -160,8 +161,10 @@ swift run -c release uproot-scan --files invoice
 
 ```text
 usage: uproot-scan <name>... [--vendor <company>]... [--exclude <text>]...
-                   [--files] [--inside-bundles] [--external] [--all]
+                   [--files] [--inside-bundles] [--external] [--all] [--timings]
 ```
+
+`--timings` además imprime cuánto tardó cada parte de la búsqueda.
 
 La aplicación también acepta argumentos de inicio:
 
@@ -224,6 +227,11 @@ Tools/                      compilación, imagen de disco, icono, disco de prueb
 - Los elementos de inicio añadidos en **Ajustes del Sistema → General → Ítems de inicio** no se muestran: macOS no los expone sin root.
 - Los nombres cortos (hasta cuatro letras) solo coinciden con palabras completas, para que «SEB» no encuentre «Sebastian». Los dígitos y guiones dentro de ese nombre se consideran parte de él: «Pro-Q» encuentra «FabFilter Pro-Q 3» y «C1» encuentra «C1 comp».
 - Una palabra genérica en lugar de un nombre («Helper», «Agent», «Preferences») coincidirá con archivos de muchos programas y algunos se marcarán. Lee la lista antes de eliminar y añade el fabricante a la búsqueda.
+- Una búsqueda se detiene a las 20 000 coincidencias y lo indica: precisa el nombre para ver el resto. En una lista de más de 5000 elementos, los tamaños solo se miden para las filas en pantalla y las marcadas.
+- Los tamaños muestran el espacio ocupado en este Mac: «≥» indica un elemento que no se pudo leer entero, y «в iCloud» (en iCloud), uno cuyos archivos solo están en iCloud.
+- Los volúmenes de red no se revisan.
+- La memoria de carpetas que acelera las búsquedas repetidas ocupa unos 100 MB para un disco entero (como máximo 200 MB) y se vacía cuando macOS se queda sin memoria.
+- El diario se guarda en un archivo por eliminación. En el primer arranque, el antiguo `history.json` se pasa a esta forma y se conserva como `history.json.migrated`; las versiones anteriores de Uproot no ven las eliminaciones registradas por esta.
 - La interfaz está actualmente solo en ruso.
 
 ## Preguntas frecuentes

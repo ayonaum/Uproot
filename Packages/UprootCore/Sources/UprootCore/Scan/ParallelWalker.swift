@@ -20,6 +20,52 @@ enum EntryType: Sendable {
     case file, directory, symlink, other
 }
 
+/// Files of the Desktop and Documents folders that "Optimize Mac Storage" left only in iCloud.
+enum CloudPlaceholders {
+    /// Runs `body` on the calling thread with downloads of iCloud placeholders turned off, so that
+    /// reading a folder or an Info.plist answers from what is on this Mac instead of fetching the
+    /// file and, without a network, waiting for it. The thread's own setting is put back afterwards:
+    /// a pool thread left with it would make a later removal on that thread fail on such files.
+    /// `body` must not suspend, or it could finish on another thread.
+    static func leftInTheCloud<Value>(_ body: () throws -> Value) rethrows -> Value {
+        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer {
+            if previous >= 0 { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous) }
+        }
+        return try body()
+    }
+}
+
+/// What a folder holds, read without `FileManager`, so that "missing" and "not allowed" stay apart.
+enum Listing {
+    /// The names in `path`, or nil when the folder exists but could not be read. A missing folder
+    /// is simply empty: most of the folders a scan looks into exist only on some machines.
+    /// `unreadable` hears about the ones that could not be read, with the error code.
+    static func names(atPath path: String, unreadable: (_ path: String, _ code: Int32) -> Void = { _, _ in }) -> [String]? {
+        guard let handle = opendir(path) else {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR { return [] }
+            unreadable(path, code)
+            return nil
+        }
+        defer { closedir(handle) }
+        var names: [String] = []
+        while let entry = readdir(handle) {
+            let length = Int(entry.pointee.d_namlen)
+            let name: String? = withUnsafePointer(to: &entry.pointee.d_name) { tuple in
+                tuple.withMemoryRebound(to: UInt8.self, capacity: length) { bytes in
+                    // A name that is not valid UTF-8 would turn into a path to some other file.
+                    String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8)
+                }
+            }
+            guard let name, name != ".", name != ".." else { continue }
+            names.append(name)
+        }
+        return names
+    }
+}
+
 /// Reads directory trees on several threads at once.
 ///
 /// For each entry the walker calls `visit`, which decides whether the entry is worth
@@ -38,6 +84,8 @@ final class ParallelWalker: @unchecked Sendable {
     private let visit: Visit
     private let onUnreadable: @Sendable (_ path: String, _ errno: Int32) -> Void
     private let threadCount: Int
+    /// Folders read by earlier scans; see `DirectoryCache`.
+    private let cache: DirectoryCache?
 
     private let condition = NSCondition()
     private var pending: [WalkDirectory] = []
@@ -46,12 +94,17 @@ final class ParallelWalker: @unchecked Sendable {
 
     private let progress = OSAllocatedUnfairLock(initialState: Snapshot())
 
-    init(threadCount: Int? = nil,
+    init(threadCount: Int? = nil, cache: DirectoryCache? = nil,
          visit: @escaping Visit,
          onUnreadable: @escaping @Sendable (_ path: String, _ errno: Int32) -> Void) {
         self.visit = visit
         self.onUnreadable = onUnreadable
-        self.threadCount = max(1, threadCount ?? min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        self.cache = cache
+        // Measured on an M4 Pro (14 cores) over the whole disk, about 700 000 entries, three
+        // interleaved runs each: 4 threads 1.7 s, 6 threads 1.4–1.6 s, 8 threads 1.9 s, 12 threads
+        // 2.5 s, 14 threads 3.3 s. Reading directories is work in the kernel, and past a handful of
+        // threads they mostly wait for one another there; more threads only make the walk slower.
+        self.threadCount = max(1, threadCount ?? min(ProcessInfo.processInfo.activeProcessorCount, 6))
     }
 
     var snapshot: Snapshot { progress.withLock { $0 } }
@@ -80,15 +133,10 @@ final class ParallelWalker: @unchecked Sendable {
     }
 
     private func workerLoop() {
-        // Never pull iCloud placeholders down from the network just to read their names.
-        // The thread comes from a shared pool and goes back to it, so the setting is undone on
-        // the way out: left on, it would make a later removal on this thread fail on such files.
-        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
-        defer {
-            if previous >= 0 { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous) }
-        }
+        CloudPlaceholders.leftInTheCloud { work() }
+    }
 
+    private func work() {
         var scratch = [UInt8]()
         scratch.reserveCapacity(256)
         var discovered: [WalkDirectory] = []
@@ -122,6 +170,35 @@ final class ParallelWalker: @unchecked Sendable {
         }
     }
 
+    /// The entries of a folder an earlier scan read, when `lstat` shows it is that folder, unchanged.
+    /// Nil sends the folder the usual way, which also reports whatever is wrong with it.
+    private func readFromCache(_ directory: WalkDirectory, scratch: inout [UInt8],
+                               discovered: inout [WalkDirectory]) -> Int? {
+        guard let cache, let expected = directory.expectedInode else { return nil }
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        if directory.device != 0, directory.device != info.st_dev { return 0 }
+        if expected != 0, info.st_ino != 0, expected != info.st_ino { return nil }
+        guard let listing = cache.listing(for: directory.path, matching: info) else { return nil }
+
+        var directory = directory
+        if directory.device == 0 { directory.device = info.st_dev }
+        listing.names.withUnsafeBufferPointer { names in
+            var start = 0
+            for index in 0..<listing.count {
+                let end = listing.ends[index]
+                let name = UnsafeBufferPointer(rebasing: names[start..<end])
+                start = end
+                if var next = visit(directory, name, listing.types[index], &scratch) {
+                    next.device = directory.device
+                    next.expectedInode = listing.inodes[index]
+                    discovered.append(next)
+                }
+            }
+        }
+        return listing.count
+    }
+
     /// A root such as /tmp may be a link. A child seen as a directory must still be a directory.
     private func openDirectory(_ directory: WalkDirectory) -> UnsafeMutablePointer<DIR>? {
         if directory.expectedInode == nil {
@@ -147,6 +224,7 @@ final class ParallelWalker: @unchecked Sendable {
     }
 
     private func read(_ directory: WalkDirectory, scratch: inout [UInt8], discovered: inout [WalkDirectory]) -> Int {
+        if let count = readFromCache(directory, scratch: &scratch, discovered: &discovered) { return count }
         guard let handle = openDirectory(directory) else { return 0 }
         defer { closedir(handle) }
 
@@ -169,8 +247,13 @@ final class ParallelWalker: @unchecked Sendable {
             return 0
         }
 
+        // Roots are few and may be links; only folders reached by the walk are kept.
+        var listing = cache != nil && directory.expectedInode != nil ? DirectoryCache.Listing(info) : nil
         var count = 0
-        while let entry = readdir(handle) {
+        while true {
+            // readdir tells the end from an error only by errno; other calls below may set it.
+            errno = 0
+            guard let entry = readdir(handle) else { break }
             let length = Int(entry.pointee.d_namlen)
             // Skip "." and "..".
             let first = entry.pointee.d_name.0
@@ -198,9 +281,14 @@ final class ParallelWalker: @unchecked Sendable {
                             case S_IFLNK: type = .symlink
                             default: type = .other
                             }
+                        } else {
+                            // A type this read could not learn must not be remembered as "other".
+                            listing = nil
                         }
                     }
-                    return visit(directory, UnsafeBufferPointer(start: bytes, count: length), type, &scratch)
+                    let name = UnsafeBufferPointer(start: bytes, count: length)
+                    listing?.append(name: name, type: type, inode: entry.pointee.d_ino)
+                    return visit(directory, name, type, &scratch)
                 }
             }
             if var next {
@@ -209,6 +297,8 @@ final class ParallelWalker: @unchecked Sendable {
                 discovered.append(next)
             }
         }
+        // A listing cut short by an error would hide what the next scan should see.
+        if errno == 0, let cache, let listing { cache.store(listing, for: directory.path) }
         return count
     }
 }

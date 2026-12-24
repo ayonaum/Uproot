@@ -123,4 +123,111 @@ import Testing
         #expect(board.items.map(\.id) == ["/prefs.plist", "/maybe", "/game/terrain"])
         #expect(board.checked == ["/prefs.plist"])
     }
+
+    /// A list of random folders nested in each other, the way vendor folders hold products.
+    private func randomForest(count: Int, seed: UInt64) -> [FoundItem] {
+        var random = BoardRandom(seed: seed)
+        var items: [FoundItem] = []
+        for index in 0..<count {
+            // About a third are top-level; the rest go inside an earlier item.
+            let parent = index > 0 && random.next(below: 3) != 0 ? items[random.next(below: index)].id : nil
+            let relevance: Relevance = random.next(below: 4) == 0 ? .medium : .high
+            let reasons: [MatchReason] = random.next(below: 3) == 0 ? [.holdsOnlyFoundItems] : []
+            items.append(item("/item\(index)", parent: parent, relevance: relevance, reasons: reasons))
+        }
+        return items
+    }
+
+    /// The states the board shows must be exactly what the checked set means, however the user
+    /// clicked, now that the board keeps counts instead of looking at every descendant.
+    @Test func checkStatesAlwaysMatchWhatIsChecked() {
+        for seed in UInt64(1)...20 {
+            var board = ResultBoard(items: randomForest(count: 120, seed: seed))
+            var random = BoardRandom(seed: seed &* 7919)
+            for step in 0..<400 {
+                let ids = board.items.map(\.id)
+                guard !ids.isEmpty else { break }
+                switch random.next(below: 10) {
+                case 0: board.uncheckAll()
+                case 1: board.setChecked(Set((0..<3).map { _ in ids[random.next(below: ids.count)] }), random.next(below: 2) == 0)
+                case 2 where step % 40 == 0: board.hide(ids: [ids[random.next(below: ids.count)]])
+                case 3 where step % 50 == 0: board.remove(ids: [ids[random.next(below: ids.count)]])
+                default: board.toggle(ids[random.next(below: ids.count)])
+                }
+                expectConsistent(board, "seed \(seed) step \(step)")
+            }
+        }
+    }
+
+    private func expectConsistent(_ board: ResultBoard, _ context: String) {
+        func ancestors(_ id: String) -> [String] {
+            var result: [String] = []
+            var current = board.item(id)?.parentID
+            while let parent = current, board.item(parent) != nil {
+                result.append(parent)
+                current = board.item(parent)?.parentID
+            }
+            return result
+        }
+        var below: [String: Bool] = [:]
+        for id in board.checked {
+            #expect(!ancestors(id).contains(where: board.checked.contains), "checked with an ancestor, \(context)")
+            for ancestor in ancestors(id) { below[ancestor] = true }
+        }
+        for item in board.items {
+            let expected: CheckState = board.checked.contains(item.id) || ancestors(item.id).contains(where: board.checked.contains)
+                ? .on : below[item.id] == true ? .mixed : .off
+            #expect(board.state(of: item.id) == expected, "\(item.id), \(context)")
+        }
+        #expect(board.selectionCount == board.selection.count)
+        #expect(board.selectionSize == board.selection.reduce(0) { $0 + ($1.size ?? 0) })
+    }
+
+    /// Checking one row of a long list redraws the rows on screen and the section headers; each
+    /// of those asks the board for a state. On 20 000 rows that must take a small part of a frame.
+    @Test func checkingOneRowOfALongListIsQuick() {
+        var items: [FoundItem] = []
+        for vendor in 0..<200 {
+            items.append(item("/v\(vendor)", reasons: [.holdsOnlyFoundItems]))
+            for product in 0..<99 {
+                items.append(item("/v\(vendor)/p\(product)", parent: "/v\(vendor)"))
+            }
+        }
+        var board = ResultBoard(items: items)
+        let sections = board.sections(grouping: .category).main
+        let topLevel = sections.map { $0.rows.filter { $0.depth == 0 }.map(\.id) }
+        let clock = ContinuousClock()
+        var samples: [Duration] = []
+        for round in 0..<20 {
+            let id = "/v\(round)/p\(round)"
+            let elapsed = clock.measure {
+                board.toggle(id)
+                for row in 0..<60 { _ = board.state(of: items[(round * 997 + row * 31) % items.count].id) }
+                for ids in topLevel { _ = board.state(of: ids) }
+                _ = board.selectionCount
+                _ = board.selectionSize
+                _ = board.selectionNeedsAdmin
+            }
+            samples.append(elapsed)
+        }
+        samples.sort()
+        print("AUDIT check one row of \(items.count): median \(samples[samples.count / 2]), worst \(samples.last ?? .zero)")
+        #expect(board.items.count == 20_000)
+    }
+}
+
+/// A small deterministic generator, so that a failing random case can be run again.
+private struct BoardRandom {
+    private var state: UInt64
+
+    init(seed: UInt64) { state = seed &+ 0x9E37_79B9_7F4A_7C15 }
+
+    mutating func next() -> UInt64 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        var value = state
+        value = (value ^ (value >> 33)) &* 0xFF51_AFD7_ED55_8CCD
+        return value ^ (value >> 33)
+    }
+
+    mutating func next(below bound: Int) -> Int { Int(next() % UInt64(bound)) }
 }

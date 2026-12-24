@@ -80,7 +80,7 @@ struct TermSet: Sendable {
 
     var all: [SearchTerm] { products + vendors }
 
-    /// Cheap test on a squashed ASCII name: can any term possibly match?
+    /// Checks whether any term occurs in the folded UTF-8 bytes before computing word boundaries.
     @inline(__always)
     func mayMatch(_ squashed: [UInt8]) -> Bool {
         for term in products where TermMatcher.contains(squashed, term.folded) { return true }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// An item to remove, pinned down at the moment of removal: the real folder it is in, with every
 /// link on the way resolved, and its own name in that folder.
@@ -25,22 +26,56 @@ struct RemovalTarget: Sendable, Equatable {
     }
 
     /// `placement` judges the path as written; `realPlacement`, made from the same environment
-    /// with its links resolved, judges where the path really leads.
-    static func resolve(_ path: String, placement: PlacementResolver, realPlacement: PlacementResolver) -> Resolution {
+    /// with its links resolved, judges where the path really leads. `folders`, shared by the items
+    /// of one list, asks `realpath` about each folder once.
+    static func resolve(_ path: String, placement: PlacementResolver, realPlacement: PlacementResolver,
+                        folders: FolderLookup? = nil) -> Resolution {
         // The text first: "Preferences/", "Library//Preferences" or a ".." must not pass for another place.
         guard let clean = PathText.normalized(path), clean != "/", !placement.isProtected(clean) else { return .refused }
         let parentText = (clean as NSString).deletingLastPathComponent
         let name = (clean as NSString).lastPathComponent
-        guard let resolved = realpath(parentText, nil) else {
-            let code = errno
+        let parent: String
+        switch folders?.answer(for: parentText) ?? FolderLookup.look(parentText) {
+        case .real(let real):
+            parent = real
+        case .failed(let code):
             return code == ENOENT || code == ENOTDIR ? .absent : .unreadable(code)
         }
-        defer { free(resolved) }
-        let target = RemovalTarget(parent: String(cString: resolved), name: name)
+        let target = RemovalTarget(parent: parent, name: name)
         // Then the place the links lead to: a folder that is a link to ~/Library makes
         // "<folder>/Preferences" the user's Preferences folder.
         guard !realPlacement.isProtected(target.path) else { return .refused }
         return .found(target)
+    }
+}
+
+/// What `realpath` said about each folder, kept while the items of one list are pinned down.
+///
+/// A thousand files in one folder would otherwise ask the same question a thousand times, and
+/// `realpath` is most of what pinning an item down costs. The answers are kept only for those few
+/// moments before anything is removed: one answer per folder is as good as one per item, since
+/// whatever the folder becomes after that is checked again where it matters (root enters the
+/// folder with `cd -P` and compares `pwd -P`).
+final class FolderLookup: Sendable {
+    enum Answer: Sendable, Equatable {
+        case real(String)
+        /// `realpath` failed with this error number.
+        case failed(Int32)
+    }
+
+    private let known = OSAllocatedUnfairLock(initialState: [String: Answer]())
+
+    func answer(for folder: String) -> Answer {
+        if let answer = known.withLock({ $0[folder] }) { return answer }
+        let answer = Self.look(folder)
+        known.withLock { $0[folder] = answer }
+        return answer
+    }
+
+    static func look(_ folder: String) -> Answer {
+        guard let resolved = realpath(folder, nil) else { return .failed(errno) }
+        defer { free(resolved) }
+        return .real(String(cString: resolved))
     }
 }
 

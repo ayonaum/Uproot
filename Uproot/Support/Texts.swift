@@ -9,12 +9,13 @@ enum Texts {
     nonisolated(unsafe) static var environment = ScanEnvironment.current
 
     /// Picks the Russian plural form: 1 объект, 2 объекта, 5 объектов.
+    /// The rule lives in the core, where it is tested; the words are the caller's.
     static func plural(_ count: Int, _ one: String, _ few: String, _ many: String) -> String {
-        let lastTwo = abs(count) % 100, last = abs(count) % 10
-        if (11...14).contains(lastTwo) { return many }
-        if last == 1 { return one }
-        if (2...4).contains(last) { return few }
-        return many
+        switch RussianPlural.form(for: count) {
+        case .one: one
+        case .few: few
+        case .many: many
+        }
     }
 
     static func objects(_ count: Int) -> String {

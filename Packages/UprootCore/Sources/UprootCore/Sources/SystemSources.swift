@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - launchd
 
@@ -14,7 +15,10 @@ struct LaunchJob: Sendable {
 }
 
 enum LaunchJobs {
-    static func all(environment env: ScanEnvironment) -> [LaunchJob] {
+    /// `unreadable` hears about a folder of jobs that exists but could not be read: the jobs in it
+    /// are unknown, which is not the same as there being none.
+    static func all(environment env: ScanEnvironment,
+                    unreadable: (_ path: String, _ code: Int32) -> Void = { _, _ in }) -> [LaunchJob] {
         let folders: [(path: String, system: Bool)] = [
             (env.home + "/Library/LaunchAgents", false),
             (env.sys("/Library/LaunchAgents"), false),
@@ -22,8 +26,8 @@ enum LaunchJobs {
         ]
         var jobs: [LaunchJob] = []
         for folder in folders {
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-            for name in names where name.hasSuffix(".plist") {
+            let names = Listing.names(atPath: folder.path, unreadable: unreadable) ?? []
+            for name in names.sorted() where name.hasSuffix(".plist") {
                 let path = folder.path + "/" + name
                 guard let plist = PropertyList.dictionary(atPath: path) else { continue }
                 var programs: [String] = []
@@ -119,31 +123,89 @@ struct MountedVolume: Sendable {
     /// The disk image file behind the volume, when it is one.
     var imagePath: String?
     var isInternal: Bool
+    /// What lies at the top of the volume, read when the scan made sure the volume answers.
+    var topNames: [String] = []
 }
 
 enum Volumes {
-    /// Volumes mounted under /Volumes, leaving out the startup disk.
-    static func mounted(environment env: ScanEnvironment) -> [MountedVolume] {
+    /// Mount points of the local volumes under /Volumes, leaving out the startup disk and hidden volumes.
+    ///
+    /// Nothing here touches a volume itself: `getfsstat` with `MNT_NOWAIT` answers from what the
+    /// kernel already knows. A network volume whose server went away blocks any call that reaches
+    /// it, in the kernel, where cancelling the scan cannot help; such volumes are not installer
+    /// leftovers anyway, so the scan leaves them out altogether.
+    static func mountPoints(environment env: ScanEnvironment) -> [String] {
         let base = env.sys("/Volumes")
         guard env.systemRoot.isEmpty else {
             // A fixture has no real mounts; its folders under /Volumes stand in for them.
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? []
-            return names.filter { !$0.hasPrefix(".") }.map {
-                MountedVolume(mountPoint: base + "/" + $0, name: $0, imagePath: nil, isInternal: false)
+            let names = Listing.names(atPath: base) ?? []
+            return names.filter { !$0.hasPrefix(".") }.sorted().map { base + "/" + $0 }
+        }
+        let capacity = getfsstat(nil, 0, MNT_NOWAIT)
+        guard capacity > 0 else { return [] }
+        var mounts = Array<statfs>(repeating: .init(), count: Int(capacity) + 8)
+        let filled = mounts.withUnsafeMutableBufferPointer { buffer in
+            getfsstat(buffer.baseAddress, Int32(buffer.count * MemoryLayout<statfs>.stride), MNT_NOWAIT)
+        }
+        guard filled > 0 else { return [] }
+        var result: [String] = []
+        for var mount in mounts.prefix(Int(filled)) {
+            let flags = UInt32(mount.f_flags)
+            guard flags & UInt32(MNT_LOCAL) != 0, flags & UInt32(MNT_ROOTFS) == 0,
+                  flags & UInt32(MNT_DONTBROWSE) == 0 else { continue }
+            let mountPoint = withUnsafePointer(to: &mount.f_mntonname) { tuple in
+                tuple.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            if mountPoint.hasPrefix(base + "/") { result.append(mountPoint) }
+        }
+        return result.sorted()
+    }
+
+    /// Name, kind and top-level names of a mounted volume, or nil when it cannot be read.
+    /// This does reach the volume, so the scan calls it only under a time limit.
+    static func describe(mountPoint: String, environment env: ScanEnvironment) -> MountedVolume? {
+        guard let names = Listing.names(atPath: mountPoint) else { return nil }
+        let fallback = (mountPoint as NSString).lastPathComponent
+        guard env.systemRoot.isEmpty else {
+            return MountedVolume(mountPoint: mountPoint, name: fallback, imagePath: nil, isInternal: false, topNames: names)
+        }
+        let values = try? URL(fileURLWithPath: mountPoint, isDirectory: true)
+            .resourceValues(forKeys: [.volumeNameKey, .volumeIsInternalKey])
+        return MountedVolume(mountPoint: mountPoint, name: values?.volumeName ?? fallback, imagePath: nil,
+                             isInternal: values?.volumeIsInternal ?? false, topNames: names)
+    }
+
+    /// Describes every volume at once, each on a thread of its own, and waits at most `timeout`
+    /// for all of them together. A volume that has not answered by then, such as a disk that
+    /// stopped responding, is reported as silent and left out of the scan. Its thread is left to
+    /// finish whenever the kernel lets it, since nothing can interrupt it.
+    static func probe(_ mountPoints: [String], timeout: Duration,
+                      describe: @escaping @Sendable (String) -> MountedVolume?) -> (answered: [MountedVolume], silent: [String]) {
+        guard !mountPoints.isEmpty else { return ([], []) }
+        let answers = OSAllocatedUnfairLock(initialState: [String: MountedVolume?]())
+        let group = DispatchGroup()
+        for mountPoint in mountPoints {
+            group.enter()
+            Thread.detachNewThread {
+                let volume = CloudPlaceholders.leftInTheCloud { describe(mountPoint) }
+                answers.withLock { $0[mountPoint] = .some(volume) }
+                group.leave()
             }
         }
-        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsInternalKey, .volumeIsRootFileSystemKey]
-        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
-        var volumes: [MountedVolume] = []
-        for url in urls where url.path.hasPrefix(base + "/") {
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            if values?.volumeIsRootFileSystem == true { continue }
-            volumes.append(MountedVolume(mountPoint: url.path,
-                                         name: values?.volumeName ?? url.lastPathComponent,
-                                         imagePath: nil,
-                                         isInternal: values?.volumeIsInternal ?? false))
+        let components = timeout.components
+        let nanoseconds = components.seconds * 1_000_000_000 + components.attoseconds / 1_000_000_000
+        _ = group.wait(timeout: .now() + .nanoseconds(Int(nanoseconds)))
+        let known = answers.withLock { $0 }
+        var answered: [MountedVolume] = []
+        var silent: [String] = []
+        for mountPoint in mountPoints {
+            switch known[mountPoint] {
+            case .some(.some(let volume)): answered.append(volume)
+            case .some(.none): continue
+            case .none: silent.append(mountPoint)
+            }
         }
-        return volumes
+        return (answered, silent)
     }
 
     /// Mount point to disk image path, for the images attached right now.

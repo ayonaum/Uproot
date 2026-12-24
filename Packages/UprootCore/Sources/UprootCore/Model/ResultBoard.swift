@@ -60,6 +60,10 @@ public struct ResultBoard: Sendable {
     private var childIDs: [String: [String]] = [:]
     /// Checked items, never an item together with one of its ancestors.
     public private(set) var checked: Set<String> = []
+    /// How many checked items lie somewhere inside each item. With it the state of a row is a
+    /// walk up its ancestors instead of a walk through everything below it, which on a list of
+    /// tens of thousands of rows is the difference between a click and a stall.
+    private var checkedBelow: [String: Int] = [:]
 
     public init(items: [FoundItem] = []) {
         // A later duplicate must neither add a row nor check the first item on its behalf.
@@ -80,7 +84,7 @@ public struct ResultBoard: Sendable {
 
     public func state(of id: String) -> CheckState {
         if checked.contains(id) || hasCheckedAncestor(id) { return .on }
-        return descendants(of: id).contains(where: checked.contains) ? .mixed : .off
+        return checkedBelow[id, default: 0] > 0 ? .mixed : .off
     }
 
     /// The combined state of several items, as shown on a section header.
@@ -109,26 +113,32 @@ public struct ResultBoard: Sendable {
         guard indexByID[id] != nil else { return }
         if on {
             guard !hasCheckedAncestor(id) else { return }
-            for descendant in descendants(of: id) { checked.remove(descendant) }
-            checked.insert(id)
+            uncheckEverything(under: id)
+            mark(id)
             promoteCompleteParent(of: id)
         } else {
             // If a folder above is checked, keep everything in it except this item.
             if let ancestor = checkedAncestor(of: id) {
-                checked.remove(ancestor)
+                unmark(ancestor)
                 checkAll(under: ancestor, except: id)
             }
-            checked.remove(id)
-            for descendant in descendants(of: id) { checked.remove(descendant) }
+            unmark(id)
+            uncheckEverything(under: id)
         }
     }
 
-    public mutating func uncheckAll() { checked.removeAll() }
+    public mutating func uncheckAll() {
+        checked.removeAll()
+        checkedBelow.removeAll()
+    }
 
     /// What to hand to the remover: every checked item, with nothing listed inside something else.
     public var selection: [FoundItem] {
         items.filter { checked.contains($0.id) }
     }
+
+    /// Number of items `selection` holds, without building it.
+    public var selectionCount: Int { checked.count }
 
     /// Number of rows that show a check mark.
     public var checkedRowCount: Int {
@@ -136,11 +146,11 @@ public struct ResultBoard: Sendable {
     }
 
     public var selectionSize: Int64 {
-        selection.reduce(0) { $0 + ($1.size ?? 0) }
+        checked.reduce(0) { total, id in total + (indexByID[id].flatMap { items[$0].size } ?? 0) }
     }
 
     public var selectionNeedsAdmin: Bool {
-        selection.contains(where: \.needsAdmin)
+        checked.contains { id in indexByID[id].map { items[$0].needsAdmin } ?? false }
     }
 
     // MARK: Updating
@@ -177,6 +187,7 @@ public struct ResultBoard: Sendable {
         items.removeAll { gone.contains($0.id) }
         checked.subtract(gone)
         rebuildIndex()
+        recountCheckedBelow()
     }
 
     // MARK: Sections
@@ -249,6 +260,42 @@ public struct ResultBoard: Sendable {
         }
     }
 
+    /// The item's ancestors that are part of the list, nearest first.
+    private func ancestors(of id: String) -> [String] {
+        var result: [String] = []
+        var current = item(id)?.parentID
+        while let parent = current, indexByID[parent] != nil {
+            result.append(parent)
+            current = item(parent)?.parentID
+        }
+        return result
+    }
+
+    private mutating func mark(_ id: String) {
+        guard checked.insert(id).inserted else { return }
+        for ancestor in ancestors(of: id) { checkedBelow[ancestor, default: 0] += 1 }
+    }
+
+    private mutating func unmark(_ id: String) {
+        guard checked.remove(id) != nil else { return }
+        for ancestor in ancestors(of: id) {
+            let left = checkedBelow[ancestor, default: 0] - 1
+            checkedBelow[ancestor] = left > 0 ? left : nil
+        }
+    }
+
+    private mutating func uncheckEverything(under id: String) {
+        guard checkedBelow[id, default: 0] > 0 else { return }
+        for descendant in descendants(of: id) { unmark(descendant) }
+    }
+
+    private mutating func recountCheckedBelow() {
+        checkedBelow = [:]
+        for id in checked {
+            for ancestor in ancestors(of: id) { checkedBelow[ancestor, default: 0] += 1 }
+        }
+    }
+
     private func descendants(of id: String) -> [String] {
         var result: [String] = []
         var stack = childIDs[id] ?? []
@@ -260,23 +307,19 @@ public struct ResultBoard: Sendable {
     }
 
     private func checkedAncestor(of id: String) -> String? {
-        var current = item(id)?.parentID
-        while let parent = current {
-            if checked.contains(parent) { return parent }
-            current = item(parent)?.parentID
-        }
-        return nil
+        guard !checked.isEmpty else { return nil }
+        return ancestors(of: id).first(where: checked.contains)
     }
 
     private func hasCheckedAncestor(_ id: String) -> Bool { checkedAncestor(of: id) != nil }
 
     /// Checks everything under `root` individually, leaving `excluded` and the path down to it unchecked.
     private mutating func checkAll(under root: String, except excluded: String) {
-        for child in childIDs[root] ?? [] where child != excluded {
-            if descendants(of: child).contains(excluded) {
-                checkAll(under: child, except: excluded)
-            } else {
-                checked.insert(child)
+        let pathDown = Set(ancestors(of: excluded))
+        var folders = [root]
+        while let folder = folders.popLast() {
+            for child in childIDs[folder] ?? [] where child != excluded {
+                if pathDown.contains(child) { folders.append(child) } else { mark(child) }
             }
         }
     }
@@ -287,8 +330,8 @@ public struct ResultBoard: Sendable {
               parent.reasons.contains(.holdsOnlyFoundItems), parent.unrelatedChildCount == 0 else { return }
         let siblings = childIDs[parentID] ?? []
         guard siblings.allSatisfy(checked.contains) else { return }
-        for sibling in siblings { checked.remove(sibling) }
-        checked.insert(parentID)
+        for sibling in siblings { unmark(sibling) }
+        mark(parentID)
         promoteCompleteParent(of: parentID)
     }
 }

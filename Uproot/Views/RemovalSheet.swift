@@ -48,8 +48,7 @@ private struct Confirmation: View {
                     ForEach(Array(session.items.enumerated()), id: \.element.id) { index, item in
                         if index > 0 { Divider().padding(.leading, 40) }
                         HStack(spacing: 9) {
-                            Image(nsImage: IconCache.icon(for: item))
-                                .resizable()
+                            ItemIcon(item: item)
                                 .frame(width: 22, height: 22)
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(item.name)
@@ -209,7 +208,8 @@ private struct Summary: View {
                     Text("Не удалось")
                         .font(.system(size: 12, weight: .semibold))
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
+                        // Lazy: a cancelled password prompt can leave thousands of rows here.
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(problems) { outcome in
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(outcome.name)
@@ -241,6 +241,12 @@ private struct Summary: View {
             VerificationLine(verification: session.verification)
 
             HStack {
+                // The quick look reads only the folders the removal touched; this one reads the whole disk.
+                if session.verification == .stopped || isQuickResult {
+                    Button("Искать ещё раз") { model.verify(session, thorough: true) }
+                        .controlSize(.large)
+                        .help("Обойти весь диск, а не только папки, откуда удалялись объекты")
+                }
                 Spacer()
                 Button("Готово", action: model.closeRemoval)
                     .keyboardShortcut(.defaultAction)
@@ -248,6 +254,10 @@ private struct Summary: View {
             }
         }
         .padding(20)
+    }
+
+    private var isQuickResult: Bool {
+        if case .done(_, _, false) = session.verification { true } else { false }
     }
 
     private func headline(done: Int, problems: Int) -> String {
@@ -284,18 +294,30 @@ struct JournalLine: View {
 }
 
 private struct VerificationLine: View {
+    @Environment(AppModel.self) private var model
     let verification: RemovalSession.Verification?
 
     var body: some View {
         HStack(spacing: 8) {
             switch verification {
-            case .checking, nil:
+            case .checking(let thorough):
                 ProgressView().controlSize(.small)
-                Text("Ищу ещё раз, не осталось ли следов…")
-            case .done(let sure, let toReview):
+                Text(thorough ? "Ищу по всему диску, не осталось ли следов…" : "Проверяю, не осталось ли следов…")
+                Spacer()
+                Button("Остановить", action: model.stopScan)
+                    .controlSize(.small)
+            case nil:
+                ProgressView().controlSize(.small)
+                Text("Проверяю, не осталось ли следов…")
+            case .done(let sure, let toReview, let thorough):
                 Image(systemName: sure == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(sure == 0 ? Color.green : Color.orange)
-                Text(text(sure: sure, toReview: toReview))
+                Text(text(sure: sure, toReview: toReview, thorough: thorough))
+                    .fixedSize(horizontal: false, vertical: true)
+            case .stopped:
+                Image(systemName: "stop.circle")
+                    .foregroundStyle(.secondary)
+                Text("Повторный поиск остановлен. В списке то, что было найдено до удаления, без удалённого.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
@@ -305,9 +327,10 @@ private struct VerificationLine: View {
         .background(.quinary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private func text(sure: Int, toReview: Int) -> String {
-        var text = sure == 0 ? "Повторный поиск: точных совпадений не осталось."
-                             : "Повторный поиск: \(Texts.plural(sure, "остался", "осталось", "осталось")) \(Texts.objects(sure))."
+    private func text(sure: Int, toReview: Int, thorough: Bool) -> String {
+        let search = thorough ? "Поиск по всему диску" : "Проверка папок, откуда удалялись объекты"
+        var text = sure == 0 ? "\(search): точных совпадений не осталось."
+                             : "\(search): \(Texts.plural(sure, "остался", "осталось", "осталось")) \(Texts.objects(sure))."
         if toReview > 0 { text += " Ещё \(Texts.objects(toReview)) без отметки — на ваше усмотрение." }
         return text
     }

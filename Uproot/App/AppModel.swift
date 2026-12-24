@@ -1,16 +1,37 @@
 import SwiftUI
 import UprootCore
 
+/// What a section header shows. It leaves the section's rows out: the list compares rows when
+/// it redraws, and comparing a header holding 20 000 rows would cost as much as the list itself.
+struct SectionHeader: Identifiable, Equatable {
+    var id: String
+    var kind: ResultSection.Kind
+    var rowCount: Int
+    /// The section's top-level items, which its check box and its size stand for.
+    var topLevelIDs: [String]
+
+    init(_ section: ResultSection) {
+        id = section.id
+        kind = section.kind
+        rowCount = section.rows.count
+        topLevelIDs = section.rows.filter { $0.depth == 0 }.map(\.id)
+    }
+
+    var isDoubtful: Bool {
+        if case .doubtful = kind { true } else { false }
+    }
+}
+
 /// One line of the result list as drawn: the list is flat, sections are rows like any other.
 enum DisplayRow: Identifiable, Equatable {
-    case header(ResultSection)
+    case header(SectionHeader)
     case item(ResultRow)
     /// The line that separates likely matches from doubtful ones.
     case doubtfulDivider(count: Int)
 
     var id: String {
         switch self {
-        case .header(let section): "header:" + section.id
+        case .header(let header): "header:" + header.id
         case .item(let row): row.id
         case .doubtfulDivider: "doubtful-divider"
         }
@@ -28,9 +49,12 @@ final class RemovalSession: Identifiable {
 
     /// What a fresh scan found after the removal.
     enum Verification: Equatable {
-        case checking
+        /// `thorough`: a full scan of the disk rather than the quick look at the folders the removal touched.
+        case checking(thorough: Bool)
         /// `sure`: items that clearly belong to the product; `toReview`: items left for the user to judge.
-        case done(sure: Int, toReview: Int)
+        case done(sure: Int, toReview: Int, thorough: Bool)
+        /// The user stopped the search; the list shows what it was before.
+        case stopped
     }
 
     let id = UUID()
@@ -50,10 +74,14 @@ final class RemovalSession: Identifiable {
     func measureMissingSizes() async {
         let unmeasured = items.filter { $0.isOnDisk && $0.size == nil }
         guard !unmeasured.isEmpty else { return }
-        let sizes = await DiskUsage.sizes(of: unmeasured)
-        for index in items.indices {
-            if let size = sizes[items[index].id] { items[index].size = size }
+        // A folder read only in part still counts with what could be read.
+        let sizes = await DiskUsage.measure(unmeasured).mapValues(\.bytes)
+        // One change, not one per item: each change of `items` redraws the sheet.
+        var measured = items
+        for index in measured.indices {
+            if let size = sizes[measured[index].id] { measured[index].size = size }
         }
+        items = measured
     }
 
     var totalSize: Int64 { items.reduce(0) { $0 + ($1.size ?? 0) } }
@@ -93,6 +121,12 @@ final class AppModel {
     private(set) var board = ResultBoard()
     private(set) var mainSections: [ResultSection] = []
     private(set) var doubtfulSections: [ResultSection] = []
+    /// The list as drawn. Kept, not computed: the list reads it on every redraw, and building
+    /// 20 000 rows again for each check mark or selected row is what made long lists stutter.
+    private(set) var displayRows: [DisplayRow] = []
+    /// Rows in the likely sections, and the items their sizes add up from.
+    private(set) var likelyCount = 0
+    private var likelyTopLevelIDs: [String] = []
     var grouping: Grouping {
         didSet {
             UserDefaults.standard.set(grouping.rawValue, forKey: "grouping")
@@ -100,12 +134,27 @@ final class AppModel {
         }
     }
     var filter = "" {
-        didSet { rebuildSections() }
+        didSet {
+            guard filter != oldValue else { return }
+            // Every letter typed would sort through the whole list; wait for a pause in typing.
+            filterTask?.cancel()
+            filterTask = Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                rebuildSections()
+            }
+        }
     }
-    var collapsedSections: Set<String> = []
+    var collapsedSections: Set<String> = [] {
+        didSet { rebuildDisplayRows() }
+    }
     /// Doubtful sections start collapsed; these are the ones the user opened.
-    var expandedDoubtfulSections: Set<String> = []
-    var showsDoubtful = false
+    var expandedDoubtfulSections: Set<String> = [] {
+        didSet { rebuildDisplayRows() }
+    }
+    var showsDoubtful = false {
+        didSet { rebuildDisplayRows() }
+    }
     /// Rows selected in the list, as opposed to rows checked for removal.
     var highlighted: Set<String> = []
 
@@ -129,9 +178,26 @@ final class AppModel {
     private let store: HistoryStore
     private let storeQueue = DispatchQueue(label: "app.uproot.Uproot.history")
     private let launch: LaunchOptions
+    /// Folders the scans of this session read, so that the next search reads only what changed.
+    private let directoryCache = DirectoryCache()
+    /// Gives the cache's memory back when macOS runs short of it.
+    private var memoryPressure: DispatchSourceMemoryPressure?
     private var scanTask: Task<Void, Never>?
     private var sizeTask: Task<Void, Never>?
+    private var filterTask: Task<Void, Never>?
     private var scanGeneration = 0
+    /// The list is long: only the rows on screen and the checked ones are measured; see `rowAppeared`.
+    private var measuresOnDemand = false
+    /// Rows waiting for their size in a long list, where only what is on screen or checked is measured.
+    private var sizeRequests: [String] = []
+    private var requestedSizes: Set<String> = []
+    /// Items whose size is a lower bound: part of them could not be read.
+    private(set) var partlyMeasured: Set<String> = []
+    /// Items with files that "Optimize Mac Storage" keeps only in iCloud, taking no space here.
+    private(set) var inCloud: Set<String> = []
+    /// The search whose on-screen rows are being measured, if any. A loop left from an earlier
+    /// search ends by itself; the rows of the new one must not wait for it.
+    private var measuringGeneration: Int?
 
     init(launch: LaunchOptions = LaunchOptions()) {
         self.launch = launch
@@ -159,6 +225,10 @@ final class AppModel {
             mergeHistory(entries)
         }
         refreshAccess()
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [directoryCache] in directoryCache.removeAll() }
+        pressure.resume()
+        memoryPressure = pressure
 
         target = launch.target
         products = launch.products
@@ -176,21 +246,16 @@ final class AppModel {
 
     var isScanning: Bool { phase == .scanning }
 
-    /// Turns whatever is still being typed into tokens.
-    func commitDrafts() {
-        Self.commit(&productDraft, into: &products)
-        Self.commit(&vendorDraft, into: &vendors)
-        Self.commit(&excludeDraft, into: &excludes)
+    /// The search after a removal is under way; Stop ends it.
+    var isVerifying: Bool {
+        if case .checking = removal?.verification { true } else { false }
     }
 
-    /// Splits typed text at commas and adds each new part to `tokens`.
-    static func commit(_ draft: inout String, into tokens: inout [String]) {
-        for part in draft.split(whereSeparator: { ",;\n".contains($0) }) {
-            let token = part.trimmingCharacters(in: .whitespaces)
-            guard !token.isEmpty, !tokens.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) else { continue }
-            tokens.append(token)
-        }
-        draft = ""
+    /// Turns whatever is still being typed into tokens.
+    func commitDrafts() {
+        TokenInput.commit(&productDraft, into: &products)
+        TokenInput.commit(&vendorDraft, into: &vendors)
+        TokenInput.commit(&excludeDraft, into: &excludes)
     }
 
     func use(_ query: SearchQuery) {
@@ -274,7 +339,18 @@ final class AppModel {
     }
 
     private func scan(_ query: SearchQuery, generation: Int) async -> ScanResult {
-        await Scanner(environment: environment).scan(query) { [weak self] progress in
+        await Scanner(environment: environment, directoryCache: directoryCache)
+            .scan(query, progress: progressHandler(generation))
+    }
+
+    /// The quick look after a removal: the folders the removed items were in, not the whole disk.
+    private func recheck(_ previous: ScanResult, removed: [FoundItem], generation: Int) async -> ScanResult {
+        await Scanner(environment: environment, directoryCache: directoryCache)
+            .recheck(previous, removed: removed, progress: progressHandler(generation))
+    }
+
+    private func progressHandler(_ generation: Int) -> @Sendable (ScanProgress) -> Void {
+        { [weak self] progress in
             Task { @MainActor in
                 guard let self, self.scanGeneration == generation else { return }
                 self.progress = progress
@@ -285,32 +361,125 @@ final class AppModel {
     private func apply(_ result: ScanResult) {
         self.result = result
         board = ResultBoard(items: result.items)
+        filterTask?.cancel()
+        filter = ""
+        filterTask?.cancel()
         collapsedSections = []
         expandedDoubtfulSections = []
         showsDoubtful = false
         highlighted = []
-        filter = ""
         rebuildSections()
         measureSizes()
     }
 
+    /// Above this many items only the rows on screen and the checked ones are measured: measuring
+    /// tens of thousands of files of a file search would keep the disk busy for nothing.
+    static let measureEverythingLimit = 5_000
+
     /// Sizes take longer than the scan; fill them in afterwards, surest items first.
     private func measureSizes() {
         sizeTask?.cancel()
-        let items = board.items.filter(\.isOnDisk).sorted { $0.relevance > $1.relevance }
-        // Each chunk redraws the whole list, so a long list gets bigger chunks, not more redraws.
-        let chunkSize = max(40, items.count / 50)
+        sizeRequests = []
+        requestedSizes = []
+        if board.items.allSatisfy({ $0.size == nil }) {
+            partlyMeasured = []
+            inCloud = []
+        }
+        let onDisk = board.items.filter { $0.isOnDisk && $0.size == nil }
+        // Decided once per list, and the same rule for the rows that come on screen.
+        measuresOnDemand = onDisk.count > Self.measureEverythingLimit
+        let wanted = measuresOnDemand ? onDisk.filter { board.checked.contains($0.id) } : onDisk
+        let generation = scanGeneration
+        let chunks = Self.chunks(of: wanted, size: max(40, wanted.count / 50))
         sizeTask = Task {
-            var start = 0
-            while start < items.count {
-                let chunk = Array(items[start..<min(start + chunkSize, items.count)])
-                start += chunk.count
-                let sizes = await DiskUsage.sizes(of: chunk)
-                guard !Task.isCancelled else { return }
-                board.applySizes(sizes)
-                rebuildSections()
+            // A chunk of sizes changes every row on screen; apply them a few times a second, not 50 times in a row.
+            var pending: [String: Int64] = [:]
+            var lastApplied = ContinuousClock.now
+            for chunk in chunks {
+                guard let sizes = await measure(chunk, generation: generation), !Task.isCancelled else { return }
+                pending.merge(sizes) { _, new in new }
+                if ContinuousClock.now - lastApplied >= .milliseconds(250) {
+                    board.applySizes(pending)
+                    pending = [:]
+                    lastApplied = .now
+                }
+            }
+            if !pending.isEmpty { board.applySizes(pending) }
+        }
+    }
+
+    /// Whole trees in each chunk, surest trees first. A folder and what was found inside it are
+    /// then measured together, in one pass over the folder, instead of once for each.
+    private static func chunks(of items: [FoundItem], size: Int) -> [[FoundItem]] {
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var trees: [String: [FoundItem]] = [:]
+        var best: [String: Relevance] = [:]
+        var order: [String] = []
+        for item in items {
+            var top = item
+            while let parent = top.parentID, let above = byID[parent] { top = above }
+            if trees[top.id] == nil { order.append(top.id) }
+            trees[top.id, default: []].append(item)
+            best[top.id] = max(best[top.id] ?? .low, item.relevance)
+        }
+        // Stable, so that trees of equal standing keep the list's order.
+        let sorted = order.enumerated().sorted { lhs, rhs in
+            let left = best[lhs.element] ?? .low, right = best[rhs.element] ?? .low
+            return left != right ? left > right : lhs.offset < rhs.offset
+        }.map(\.element)
+        var chunks: [[FoundItem]] = []
+        var current: [FoundItem] = []
+        for id in sorted {
+            current += trees[id] ?? []
+            if current.count >= size {
+                chunks.append(current)
+                current = []
             }
         }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    /// A row of a long list came on screen: measure it, together with the others that did.
+    func rowAppeared(_ id: String) {
+        guard measuresOnDemand, let item = board.item(id), item.isOnDisk,
+              item.size == nil, requestedSizes.insert(id).inserted else { return }
+        sizeRequests.append(id)
+        guard measuringGeneration != scanGeneration else { return }
+        let generation = scanGeneration
+        measuringGeneration = generation
+        Task {
+            defer { if measuringGeneration == generation { measuringGeneration = nil } }
+            while !sizeRequests.isEmpty, generation == scanGeneration {
+                // A short pause gathers the rows of one scroll into one measurement.
+                try? await Task.sleep(for: .milliseconds(250))
+                let batch = sizeRequests.prefix(200).compactMap { board.item($0) }
+                sizeRequests.removeFirst(min(200, sizeRequests.count))
+                guard let sizes = await measure(batch, generation: generation) else { return }
+                board.applySizes(sizes)
+            }
+        }
+    }
+
+    /// Sizes of `items`, noting which are only a lower bound and which are kept in iCloud; nil
+    /// when the measuring was cancelled or the list is another search's by now, so that what it
+    /// found cannot mark the rows of the new list.
+    private func measure(_ items: [FoundItem], generation: Int) async -> [String: Int64]? {
+        let measured = await DiskUsage.measure(items)
+        guard generation == scanGeneration, !Task.isCancelled else { return nil }
+        for (id, measurement) in measured {
+            if measurement.isComplete { partlyMeasured.remove(id) } else { partlyMeasured.insert(id) }
+            if measurement.hasCloudOnlyFiles { inCloud.insert(id) } else { inCloud.remove(id) }
+        }
+        return measured.mapValues(\.bytes)
+    }
+
+    /// The size column of a row.
+    func sizeText(of item: FoundItem) -> String {
+        guard let size = item.size else { return item.isOnDisk ? "…" : "" }
+        if size == 0 && inCloud.contains(item.id) { return "в iCloud" }
+        if partlyMeasured.contains(item.id) { return size > 0 ? "≥ " + Texts.size(size) : "?" }
+        return size > 0 ? Texts.size(size) : "—"
     }
 
     // MARK: Result list
@@ -319,12 +488,15 @@ final class AppModel {
         let sections = board.sections(grouping: grouping, filter: filter)
         mainSections = sections.main
         doubtfulSections = sections.doubtful
+        likelyCount = mainSections.reduce(0) { $0 + $1.rows.count }
+        likelyTopLevelIDs = mainSections.flatMap { $0.rows.filter { $0.depth == 0 }.map(\.id) }
+        rebuildDisplayRows()
     }
 
-    var displayRows: [DisplayRow] {
+    private func rebuildDisplayRows() {
         var rows: [DisplayRow] = []
         for section in mainSections {
-            rows.append(.header(section))
+            rows.append(.header(SectionHeader(section)))
             if !collapsedSections.contains(section.id) { rows += section.rows.map(DisplayRow.item) }
         }
         let doubtfulCount = doubtfulSections.reduce(0) { $0 + $1.rows.count }
@@ -332,27 +504,30 @@ final class AppModel {
             rows.append(.doubtfulDivider(count: doubtfulCount))
             if showsDoubtful {
                 for section in doubtfulSections {
-                    rows.append(.header(section))
+                    rows.append(.header(SectionHeader(section)))
                     if expandedDoubtfulSections.contains(section.id) { rows += section.rows.map(DisplayRow.item) }
                 }
             }
         }
-        return rows
+        if rows != displayRows { displayRows = rows }
     }
 
-    var likelyCount: Int { mainSections.reduce(0) { $0 + $1.rows.count } }
-    var likelySize: Int64 { mainSections.reduce(0) { $0 + $1.size } }
+    var likelySize: Int64 { size(of: likelyTopLevelIDs) }
 
-    func isCollapsed(_ section: ResultSection) -> Bool {
-        if case .doubtful = section.kind { return !expandedDoubtfulSections.contains(section.id) }
-        return collapsedSections.contains(section.id)
+    /// Combined size of items, taken from the board so that it follows the sizes as they come in.
+    func size(of ids: [String]) -> Int64 {
+        ids.reduce(0) { $0 + (board.item($1)?.size ?? 0) }
     }
 
-    func toggleCollapsed(_ section: ResultSection) {
-        if case .doubtful = section.kind {
-            expandedDoubtfulSections.formSymmetricDifference([section.id])
+    func isCollapsed(_ header: SectionHeader) -> Bool {
+        header.isDoubtful ? !expandedDoubtfulSections.contains(header.id) : collapsedSections.contains(header.id)
+    }
+
+    func toggleCollapsed(_ header: SectionHeader) {
+        if header.isDoubtful {
+            expandedDoubtfulSections.formSymmetricDifference([header.id])
         } else {
-            collapsedSections.formSymmetricDifference([section.id])
+            collapsedSections.formSymmetricDifference([header.id])
         }
     }
 
@@ -365,9 +540,8 @@ final class AppModel {
     }
 
     /// Checks a whole section, or unchecks it when everything in it is already checked.
-    func toggle(_ section: ResultSection) {
-        let topLevel = section.rows.filter { $0.depth == 0 }.map(\.id)
-        board.setChecked(topLevel, board.state(of: topLevel) != .on)
+    func toggle(_ header: SectionHeader) {
+        board.setChecked(header.topLevelIDs, board.state(of: header.topLevelIDs) != .on)
     }
 
     /// Space bar: flips the check marks of the selected rows together.
@@ -426,20 +600,49 @@ final class AppModel {
             highlighted.subtract(gone)
             rebuildSections()
 
-            // Look again, the way one reruns `find` after `rm`, and show what is still there.
-            session.verification = .checking
-            scanGeneration += 1
-            let generation = scanGeneration
-            let fresh = await scan(query, generation: generation)
+            // Look again, the way one reruns `find` after `rm`, and show what is still there:
+            // quickly, in the folders the removal touched, unless the user asks for a full search.
+            verify(session, thorough: false)
+        }
+    }
+
+    /// Searches again after a removal and reports what is still there. The search is `scanTask`,
+    /// so a new search, Stop or closing the sheet ends it instead of leaving it to run unseen.
+    func verify(_ session: RemovalSession, thorough: Bool) {
+        guard let query = result?.query, session.stage == .finished else { return }
+        scanTask?.cancel()
+        sizeTask?.cancel()
+        session.verification = .checking(thorough: thorough)
+        scanGeneration += 1
+        let generation = scanGeneration
+        let previous = result
+        let removed = session.items
+        scanTask = Task {
+            let fresh = if !thorough, let previous {
+                await recheck(previous, removed: removed, generation: generation)
+            } else {
+                await scan(query, generation: generation)
+            }
             guard generation == scanGeneration else { return }
+            guard !Task.isCancelled, !fresh.wasCancelled else {
+                session.verification = .stopped
+                return
+            }
             apply(fresh)
             phase = .results
             session.verification = .done(sure: fresh.items.filter { $0.relevance == .high }.count,
-                                         toReview: fresh.items.filter { $0.relevance == .medium }.count)
+                                         toReview: fresh.items.filter { $0.relevance == .medium }.count,
+                                         thorough: thorough)
         }
     }
 
     func closeRemoval() {
+        if case .checking = removal?.verification {
+            scanTask?.cancel()
+            scanGeneration += 1
+            // The list stays as it was before the search; what had no size yet still gets one.
+            measureSizes()
+        }
         removal = nil
     }
 
@@ -506,11 +709,15 @@ final class AppModel {
     }
 
     func refreshAccess() {
-        hasFullDiskAccess = isFixture || FullDiskAccess.isGranted
+        let granted = isFixture || FullDiskAccess.isGranted
+        // What may be read has changed: names read before must not stand in for that.
+        if granted != hasFullDiskAccess { directoryCache.removeAll() }
+        hasFullDiskAccess = granted
     }
 }
 
 /// Launch arguments, used for opening the app straight into a search and for testing.
+/// `LaunchArguments` in the core parses them and lists them all; this adds what only the app needs.
 ///
 ///     --name <text>     a program or file name; may be repeated
 ///     --files           search for files by name instead of for a program
@@ -534,37 +741,16 @@ struct LaunchOptions {
     var removeAfterScan = false
 
     init(arguments: [String] = Array(CommandLine.arguments.dropFirst())) {
-        var arguments = arguments
-        func value() -> String? { arguments.isEmpty ? nil : arguments.removeFirst() }
-        while let argument = value() {
-            switch argument {
-            case "--name": if let name = value() { products.append(name) }
-            case "--vendor": if let name = value() { vendors.append(name) }
-            case "--files": target = .files
-            case "--scan": startScan = true
-            case "--fixture":
-                // No value at all still means "a fixture was asked for", so that it fails the check.
-                let path = value() ?? ""
-                guard path.hasPrefix("/") else {
-                    fixtureRoot = path
-                    continue
-                }
-                // The real path: "/tmp/x" and "/private/tmp/x" must not look like two places.
-                fixtureRoot = realpath(path, nil).map { resolved in
-                    defer { free(resolved) }
-                    return String(cString: resolved)
-                } ?? path
-            case "--show": show = value()
-            case "--filter": filter = value()
-            case "--window":
-                let parts = (value() ?? "").split(separator: "x").compactMap { Double($0) }
-                if parts.count == 2, parts.allSatisfy({ (200...10_000).contains($0) }) {
-                    windowSize = CGSize(width: parts[0], height: parts[1])
-                }
-            case "--remove": removeAfterScan = true
-            default: break
-            }
-        }
+        let parsed = LaunchArguments(arguments: arguments)
+        target = parsed.target
+        products = parsed.products
+        vendors = parsed.vendors
+        startScan = parsed.startScan
+        fixtureRoot = parsed.fixtureRoot
+        show = parsed.show
+        filter = parsed.filter
+        windowSize = parsed.windowSize.map { CGSize(width: $0.width, height: $0.height) }
+        removeAfterScan = parsed.removeAfterScan
     }
 
     /// Why the `--fixture` folder cannot be used, or nil when it can or none was given.

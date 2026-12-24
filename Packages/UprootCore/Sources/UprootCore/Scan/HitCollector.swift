@@ -26,36 +26,58 @@ final class HitCollector: @unchecked Sendable {
         var recentNames: [String] = []
         var unreadable: [String] = []
         var unreadableCount = 0
+        /// Every folder counted, so that one the walk and the identifier lookup both failed to read counts once.
+        var unreadablePaths = Set<String>()
     }
 
     private let terms: TermSet
     private let layout: ScanLayout
+    /// Fast names are already NFC, so compare them with the same spelling of each skipped name.
+    private let skippedNamesByLength: [Int: [[UInt8]]]
+    /// Only these last components can require a lookup of the entire path.
+    private let restrictedNames: Set<String>
     private let placement: PlacementResolver
     private let options: ScanOptions
     private let excludes: [String]
     /// A file search lists matches inside matching folders too, as `find` would.
     private let listsInsideMatches: Bool
+    private let hitLimit: Int?
+    private let onLimitReached: (@Sendable () -> Void)?
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let logger = Logger(subsystem: "app.uproot.Uproot", category: "scan")
 
+    /// The first `hitLimit` distinct paths depend on which walker threads get here first.
+    /// The callback runs once outside the lock, immediately for a nonpositive limit.
     init(terms: TermSet, layout: ScanLayout, placement: PlacementResolver, options: ScanOptions, excludes: [String],
-         listsInsideMatches: Bool = false) {
+         listsInsideMatches: Bool = false, hitLimit: Int? = nil, onLimitReached: (@Sendable () -> Void)? = nil) {
         self.terms = terms
         self.layout = layout
+        let names = layout.skippedNames.map { Array($0.precomposedStringWithCanonicalMapping.utf8) }
+        self.skippedNamesByLength = Dictionary(grouping: names, by: \.count)
+        let restricted = layout.skippedPaths.union(layout.shallowPaths)
+        self.restrictedNames = Set(restricted.map { ($0 as NSString).lastPathComponent })
         self.placement = placement
         self.options = options
         self.listsInsideMatches = listsInsideMatches
         self.excludes = excludes.map { $0.lowercased() }.filter { !$0.isEmpty }
+        self.hitLimit = hitLimit
+        self.onLimitReached = onLimitReached
+        if let hitLimit, hitLimit <= 0 { onLimitReached?() }
     }
 
     var hits: [String: RawHit] { state.withLock { $0.hits } }
     var hitCount: Int { state.withLock { $0.hits.count } }
+    var limitReached: Bool {
+        guard let hitLimit else { return false }
+        return state.withLock { $0.hits.count >= hitLimit }
+    }
     var recentNames: [String] { state.withLock { $0.recentNames } }
     var unreadable: (sample: [String], count: Int) { state.withLock { ($0.unreadable, $0.unreadableCount) } }
 
     func noteUnreadable(path: String, code: Int32) {
         guard code == EACCES || code == EPERM || code == ESTALE || code == ELOOP || code == ENOTDIR else { return }
         state.withLock {
+            guard $0.unreadablePaths.insert(path).inserted else { return }
             $0.unreadableCount += 1
             if $0.unreadable.count < 200 { $0.unreadable.append(path) }
         }
@@ -75,11 +97,14 @@ final class HitCollector: @unchecked Sendable {
     /// The walker's callback. Runs on many threads at once.
     func visit(parent: WalkDirectory, name bytes: UnsafeBufferPointer<UInt8>, type: EntryType,
                scratch: inout [UInt8]) -> WalkDirectory? {
+        if type == .directory, let candidates = skippedNamesByLength[bytes.count],
+           candidates.contains(where: { bytes.elementsEqual($0) }) { return nil }
+
         // Most names cannot match; settle those without building a String.
-        let isASCII = NameFolding.squashASCII(bytes, into: &scratch)
-        if isASCII && !terms.mayMatch(scratch) {
+        let squashed = NameFolding.squashASCII(bytes, into: &scratch) || NameFolding.squashUTF8(bytes, into: &scratch)
+        if squashed && !terms.mayMatch(scratch) {
             guard type == .directory, parent.remainingDepth > 0 else { return nil }
-            // squashASCII already verified every byte of this directory name.
+            // Both fast paths verify every byte of the directory name.
             return descend(parent: parent, name: String(decoding: bytes, as: UTF8.self))
         }
 
@@ -88,6 +113,8 @@ final class HitCollector: @unchecked Sendable {
             return nil
         }
         if name == ".DS_Store" || name == ".localized" { return nil }
+        // A decomposed name can still equal a skipped name even when its bytes differ.
+        if type == .directory, !squashed, layout.skippedNames.contains(name) { return nil }
         let evaluation = terms.evaluate(NameFolding.fold(name))
         if evaluation.isEmpty {
             return type == .directory ? descend(parent: parent, name: name) : nil
@@ -96,7 +123,7 @@ final class HitCollector: @unchecked Sendable {
         let path = Self.join(parent.path, name)
         if isExcluded(path) { return nil }
         // A place the scan stays out of is not a result either.
-        if type == .directory, layout.skippedNames.contains(name) || layout.skippedPaths.contains(path) { return nil }
+        if type == .directory, layout.skippedPaths.contains(path) { return nil }
         // A standard folder is nobody's leftover: "Preferences" or "VST3" as a search word must
         // not offer the folder of that name, nor a link standing in its place. A program search
         // looks inside it instead; a file search lists it, as `find` would, and the remover refuses it.
@@ -111,11 +138,14 @@ final class HitCollector: @unchecked Sendable {
         }
         let hit = RawHit(path: path, type: type, isBundle: isBundle, evaluation: evaluation,
                          underVendor: parent.underVendor, foreignBundle: parent.foreignBundle)
-        state.withLock {
+        let reachedLimit = state.withLock {
+            if let hitLimit, $0.hits.count >= hitLimit { return false }
             $0.hits[path] = hit
             $0.recentNames.append(name)
             if $0.recentNames.count > 6 { $0.recentNames.removeFirst() }
+            return $0.hits.count == hitLimit
         }
+        if reachedLimit { onLimitReached?() }
 
         // A product match stands for everything inside it. A vendor folder is opened to
         // find the product within, since the vendor may have other products installed.
@@ -128,14 +158,15 @@ final class HitCollector: @unchecked Sendable {
     }
 
     private func descend(parent: WalkDirectory, name: String) -> WalkDirectory? {
-        guard parent.remainingDepth > 0, !layout.skippedNames.contains(name) else { return nil }
+        guard parent.remainingDepth > 0 else { return nil }
         let path = Self.join(parent.path, name)
-        guard !layout.skippedPaths.contains(path) else { return nil }
+        let checkPath = restrictedNames.contains(name)
+        if checkPath && layout.skippedPaths.contains(path) { return nil }
 
         let depthLeft = parent.remainingDepth == Int.max ? Int.max : parent.remainingDepth - 1
         var child = WalkDirectory(path: path, remainingDepth: depthLeft,
                                   underVendor: parent.underVendor, foreignBundle: parent.foreignBundle)
-        if layout.shallowPaths.contains(path) { child.remainingDepth = 0 }
+        if checkPath && layout.shallowPaths.contains(path) { child.remainingDepth = 0 }
         if Bundles.isBundle(name: name) {
             guard options.searchInsideBundles else { return nil }
             if child.foreignBundle == nil { child.foreignBundle = name }

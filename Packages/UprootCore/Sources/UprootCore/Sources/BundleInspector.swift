@@ -18,7 +18,11 @@ enum BundleInspector {
         var namesProduct: Bool
     }
 
-    static func info(atPath path: String) -> Info? {
+    static func info(atPath path: String, cache: BundleInfoCache = BundleInfoCache()) -> Info? {
+        cache.info(atPath: path) { readInfo(atPath: path) }
+    }
+
+    private static func readInfo(atPath path: String) -> Info? {
         let candidates = [
             path + "/Contents/Info.plist",
             path + "/Info.plist",
@@ -38,7 +42,8 @@ enum BundleInspector {
     /// Only bundles the name match is sure about count, and only where software is installed:
     /// an identifier taken from a doubtful match, or from a "Gadget.app" anybody could leave in
     /// Downloads, would drag another program's preferences, caches and daemons into the results.
-    static func identifiers(of hits: [RawHit], resolver: PlacementResolver, products: [SearchTerm]) -> [FoundIdentifier] {
+    static func identifiers(of hits: [RawHit], resolver: PlacementResolver, products: [SearchTerm],
+                            cache: BundleInfoCache = BundleInfoCache()) -> [FoundIdentifier] {
         var seen = Set<String>()
         var result: [FoundIdentifier] = []
         for hit in hits where hit.isBundle && hit.foreignBundle == nil {
@@ -46,7 +51,7 @@ enum BundleInspector {
                   let ext = Bundles.pathExtension(of: hit.path), Bundles.identifiable.contains(ext) else { continue }
             let placement = resolver.resolve(path: hit.path)
             guard !placement.personal, placement.installSlot || placement.nearInstallSlot,
-                  let identifier = info(atPath: hit.path)?.identifier, isSpecific(identifier) else { continue }
+                  let identifier = info(atPath: hit.path, cache: cache)?.identifier, isSpecific(identifier) else { continue }
             if seen.insert(identifier.lowercased()).inserted {
                 result.append(FoundIdentifier(identifier: identifier, namesProduct: names(identifier, anyOf: products)))
             }
@@ -93,14 +98,15 @@ enum BundleInspector {
     /// "Notes.app" with Apple's identifier in ~/Applications, and it would switch off the guard
     /// on the notes of the real Notes.
     static func removableAppleIdentifiers(of hits: [RawHit], environment env: ScanEnvironment,
-                                          isSignedByApple: AppleSignatureCheck) -> [String] {
+                                          isSignedByApple: AppleSignatureCheck,
+                                          cache: BundleInfoCache = BundleInfoCache()) -> [String] {
         let applications = env.sys("/Applications") + "/"
         var result = Set<String>()
         for hit in hits where hit.isBundle && hit.foreignBundle == nil && hit.evaluation.product?.kind == .exact {
             var status = stat()
             guard hit.path.hasPrefix(applications), Bundles.pathExtension(of: hit.path) == "app",
                   lstat(hit.path, &status) == 0, !Assembler.isGuardedBySystem(status),
-                  let identifier = info(atPath: hit.path)?.identifier?.lowercased(),
+                  let identifier = info(atPath: hit.path, cache: cache)?.identifier?.lowercased(),
                   identifier.hasPrefix("com.apple."), identifier.split(separator: ".").count >= 3,
                   isSignedByApple(hit.path, identifier) else { continue }
             result.insert(identifier)

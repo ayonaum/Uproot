@@ -19,8 +19,8 @@ struct Receipts: Sendable {
     private var directory: String { environment.sys("/private/var/db/receipts") }
 
     /// Package identifiers of every receipt on the machine.
-    func packageIDs() -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+    func packageIDs(unreadable: (_ path: String, _ code: Int32) -> Void = { _, _ in }) -> [String] {
+        let names = Listing.names(atPath: directory, unreadable: unreadable) ?? []
         return names.filter { $0.hasSuffix(".plist") }.map { String($0.dropLast(".plist".count)) }.sorted()
     }
 
@@ -41,8 +41,18 @@ struct Receipts: Sendable {
     /// install prefix and the line, then normalized, and a path that climbs with ".." anywhere,
     /// in the prefix too, is left out: "/Applications/../System" is not under /Applications.
     func payload(of record: ReceiptRecord) -> [String] {
-        guard FileManager.default.fileExists(atPath: record.bomPath),
-              let output = Shell.run("/usr/bin/lsbom", ["-s", record.bomPath]), output.succeeded else { return [] }
+        readPayload(of: record) ?? []
+    }
+
+    /// The payload, or nil when the bill of materials is there but `lsbom` could not read it:
+    /// then what the package installed is unknown, which the scan reports rather than hides.
+    func readPayload(of record: ReceiptRecord) -> [String]? {
+        var info = stat()
+        guard lstat(record.bomPath, &info) == 0 else { return [] }
+        // lsbom exits with 0 even when it cannot open the file, and only says so on stderr. A real
+        // bill of materials lists at least "." for the install prefix, so no output means a failure.
+        guard let output = Shell.run("/usr/bin/lsbom", ["-s", record.bomPath]), output.succeeded,
+              !output.stdout.isEmpty else { return nil }
 
         var paths: [String] = []
         for line in output.stdout.split(separator: "\n") {

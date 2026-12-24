@@ -172,34 +172,42 @@ import Testing
         #expect(store.entries().map(\.id) == [record.id])
     }
 
-    /// An atomic write could replace a read-protected file in a writable directory.
+    /// An atomic write could replace a read-protected journal left by an earlier build.
     @Test func anUnreadableJournalIsNeverOverwritten() throws {
         let f = try Fixture()
         let store = HistoryStore(folder: URL(fileURLWithPath: f.root))
         let file = f.sys("/history.json")
         let record = entry()
-        try #require(store.append(record))
-        let original = try Data(contentsOf: URL(fileURLWithPath: file))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let original = try encoder.encode([record])
+        try original.write(to: URL(fileURLWithPath: file))
         try #require(chmod(file, 0) == 0)
         defer { chmod(file, 0o600) }
         #expect(!store.append(entry()))
         #expect(!store.replace(record))
+        #expect(!store.clearEntries())
         try #require(chmod(file, 0o600) == 0)
         #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == original)
+        #expect(store.entries().map(\.id) == [record.id])
     }
 
+    /// A damaged legacy file cannot displace records already saved in separate files.
     @Test func successiveDamagedJournalsAreBothKept() throws {
         let f = try Fixture()
         let store = HistoryStore(folder: URL(fileURLWithPath: f.root))
-        for text in ["first", "second"] {
+        let records = [entry(), entry()]
+        for (text, record) in zip(["first", "second"], records) {
             try f.file(f.sys("/history.json"), text)
-            #expect(store.append(entry()))
+            #expect(store.append(record))
         }
         let copies = try FileManager.default.contentsOfDirectory(atPath: f.root)
             .filter { $0.hasPrefix("history.json.unreadable") }
         let contents = try copies.map { try String(contentsOfFile: f.sys("/" + $0), encoding: .utf8) }
         #expect(contents.sorted() == ["first", "second"])
-        #expect(store.entries().count == 1)
+        let saved = store.entries()
+        #expect(saved.count == 2)
+        #expect(Set(saved.map(\.id)) == Set(records.map(\.id)))
     }
 
     /// Use a sparse file to exercise the size limit without allocating a large buffer.

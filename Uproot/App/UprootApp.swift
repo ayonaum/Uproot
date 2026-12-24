@@ -11,7 +11,20 @@ enum Launcher {
             FileHandle.standardError.write(Data("Uproot: \(problem)\n".utf8))
             exit(2)
         }
+        raiseOpenFileLimit()
         UprootApp.main()
+    }
+
+    /// Measuring sizes keeps a folder open at every level it goes down, in several trees at once,
+    /// and the 256 open files macOS allows an app by default can run out on deep trees: the size
+    /// would then read "≥", and the journal or an icon could fail to open meanwhile.
+    private static func raiseOpenFileLimit() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        let wanted = min(rlim_t(4096), limit.rlim_max)
+        guard limit.rlim_cur < wanted else { return }
+        limit.rlim_cur = wanted
+        setrlimit(RLIMIT_NOFILE, &limit)
     }
 }
 
@@ -41,10 +54,10 @@ struct UprootApp: App {
                     .disabled(model.isScanning || model.removal != nil)
                 Button("Остановить", action: model.stopScan)
                     .keyboardShortcut(".", modifiers: .command)
-                    .disabled(!model.isScanning)
+                    .disabled(!model.isScanning && !model.isVerifying)
                 Divider()
                 Button("Удалить отмеченное…", action: model.requestRemoval)
-                    .disabled(model.phase != .results || model.removal != nil || model.board.selection.isEmpty)
+                    .disabled(model.phase != .results || model.removal != nil || model.board.checked.isEmpty)
                 Button("Снять все отметки", action: model.uncheckAll)
                     .disabled(model.board.checked.isEmpty)
                 Divider()
@@ -104,7 +117,9 @@ struct RootView: View {
             }
         }
         .navigationSubtitle(model.isFixture ? "тестовый диск" : "")
-        .sheet(item: $model.removal) { session in
+        // Closed by Esc or by a button, the sheet goes through `closeRemoval`, which also stops
+        // the search after a removal that is still running.
+        .sheet(item: Binding(get: { model.removal }, set: { if $0 == nil { model.closeRemoval() } })) { session in
             RemovalSheet(session: session)
                 .environment(model)
                 .environment(\.locale, interfaceLocale)

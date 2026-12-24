@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import UprootCore
 
 /// Administrator rights by way of the standard macOS password prompt.
@@ -39,19 +40,31 @@ enum ElevationHelper {
         let command = PrivilegedLaunch.command(scriptPath: file, sha256: digest)
         let source = appleScript(running: command, asAdministrator: asAdministrator)
 
+        logger.info("Asking for administrator rights to run a script of \(contents.count) bytes")
         let result = try runOsascript(source)
-        if result.status == 0 { return result.stdout }
+        if result.status == 0 {
+            logger.info("The script ran as root")
+            return result.stdout
+        }
         // osascript reports the error number in brackets: -128 is Cancel in the password prompt.
-        if result.stderr.contains("(-128)") { throw ElevationError.cancelled }
+        if result.stderr.contains("(-128)") {
+            logger.info("The password prompt was cancelled")
+            throw ElevationError.cancelled
+        }
         if result.stderr.contains("(\(PrivilegedLaunch.alteredScriptStatus))") {
+            logger.error("Root refused a script that changed after it was written")
             throw ElevationError.failed("Скрипт удаления изменился до запуска, поэтому ничего не выполнено.")
         }
         if result.stderr.contains("(\(PrivilegedLaunch.unreadableScriptStatus))") {
+            logger.error("Root could not read the script file")
             throw ElevationError.failed("Не удалось передать скрипт удаления, поэтому ничего не выполнено.")
         }
         let message = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        logger.error("osascript ended with status \(result.status): \(message, privacy: .private)")
         throw ElevationError.failed(message.isEmpty ? "osascript: код \(result.status)" : message)
     }
+
+    private static let logger = Logger(subsystem: "app.uproot.Uproot", category: "elevation")
 
     /// One line of AppleScript. The command goes into an AppleScript string, so its backslashes
     /// and quotes are escaped; everything inside the command is already quoted for the shell.

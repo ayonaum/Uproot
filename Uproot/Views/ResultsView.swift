@@ -80,9 +80,19 @@ private struct ResultsHeader: View {
         guard let result = model.result else { return nil }
         var parts: [String] = []
         if result.wasCancelled { parts.append("поиск остановлен, результаты неполные") }
-        parts.append("проверено \(Texts.number(result.entriesScanned)) за \(String(format: "%.1f", result.duration)) с")
+        if result.reachedHitLimit {
+            parts.append("показаны первые \(Texts.number(ScanResult.hitLimit)) совпадений — уточните запрос")
+        }
+        if result.isRecheck {
+            parts.append("быстрая проверка после удаления")
+        } else {
+            parts.append("проверено \(Texts.number(result.entriesScanned)) за \(String(format: "%.1f", result.duration)) с")
+        }
         if result.unreadableCount > 0 && !model.hasFullDiskAccess {
             parts.append("не удалось прочитать \(Texts.number(result.unreadableCount)) \(Texts.plural(result.unreadableCount, "папку", "папки", "папок"))")
+        }
+        for volume in result.unresponsiveVolumes {
+            parts.append("том «\((volume as NSString).lastPathComponent)» не ответил и пропущен")
         }
         return parts.joined(separator: " · ")
     }
@@ -97,8 +107,8 @@ private struct ResultsList: View {
         List(selection: $model.highlighted) {
             ForEach(model.displayRows) { row in
                 switch row {
-                case .header(let section):
-                    SectionHeaderView(section: section)
+                case .header(let header):
+                    SectionHeaderView(header: header)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 2, trailing: 8))
                         .selectionDisabled()
@@ -151,25 +161,26 @@ private struct ResultsList: View {
 
 private struct SectionHeaderView: View {
     @Environment(AppModel.self) private var model
-    let section: ResultSection
+    let header: SectionHeader
 
     var body: some View {
-        let collapsed = model.isCollapsed(section)
+        let collapsed = model.isCollapsed(header)
+        let size = model.size(of: header.topLevelIDs)
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
                 .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(.secondary)
                 .rotationEffect(.degrees(collapsed ? 0 : 90))
                 .frame(width: 12)
-            CheckBox(state: model.board.state(of: section.rows.filter { $0.depth == 0 }.map(\.id))) {
-                model.toggle(section)
+            CheckBox(state: model.board.state(of: header.topLevelIDs)) {
+                model.toggle(header)
             }
             IconTile(symbol: symbol, tint: tint)
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Text(Texts.number(section.rows.count))
+            Text(Texts.number(header.rowCount))
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -177,8 +188,8 @@ private struct SectionHeaderView: View {
                 .padding(.vertical, 1)
                 .background(.quaternary, in: Capsule())
             Spacer(minLength: 8)
-            if section.size > 0 {
-                Text(Texts.size(section.size))
+            if size > 0 {
+                Text(Texts.size(size))
                     .font(.system(size: 12))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -186,12 +197,12 @@ private struct SectionHeaderView: View {
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
-        .onTapGesture { model.toggleCollapsed(section) }
+        .onTapGesture { model.toggleCollapsed(header) }
         .animation(.easeOut(duration: 0.12), value: collapsed)
     }
 
     private var title: String {
-        switch section.kind {
+        switch header.kind {
         case .category(let category): category.title
         case .location(let title): title
         case .doubtful(let owner): owner
@@ -199,7 +210,7 @@ private struct SectionHeaderView: View {
     }
 
     private var symbol: String {
-        switch section.kind {
+        switch header.kind {
         case .category(let category): category.symbol
         case .location: "folder.fill"
         case .doubtful: "questionmark"
@@ -207,7 +218,7 @@ private struct SectionHeaderView: View {
     }
 
     private var tint: Color {
-        switch section.kind {
+        switch header.kind {
         case .category(let category): category.tint
         case .location: .blue
         case .doubtful: .gray
@@ -221,14 +232,13 @@ private struct ResultRowView: View {
     @State private var isHovered = false
 
     var body: some View {
-        let item = row.item
+        // The board's copy carries the size measured since the list was built.
+        let item = model.board.item(row.id) ?? row.item
         HStack(spacing: 9) {
             CheckBox(state: model.board.state(of: item.id)) {
                 model.toggle(item.id)
             }
-            Image(nsImage: IconCache.icon(for: item))
-                .resizable()
-                .interpolation(.high)
+            ItemIcon(item: item)
                 .frame(width: 26, height: 26)
 
             VStack(alignment: .leading, spacing: 1) {
@@ -272,7 +282,7 @@ private struct ResultRowView: View {
                     .foregroundStyle(.tertiary)
                     .help("Для удаления потребуется пароль администратора")
             }
-            Text(item.size.map { $0 > 0 ? Texts.size($0) : "—" } ?? (item.isOnDisk ? "…" : ""))
+            Text(model.sizeText(of: item))
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -282,7 +292,15 @@ private struct ResultRowView: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .help("\(Texts.abbreviate(item.path))\n\(item.allReasonsText)")
+        .onAppear { model.rowAppeared(row.id) }
+        .help(help(for: item))
+    }
+
+    private func help(for item: FoundItem) -> String {
+        var text = "\(Texts.abbreviate(item.path))\n\(item.allReasonsText)"
+        if model.partlyMeasured.contains(item.id) { text += "\nЧасть содержимого прочитать не удалось: размер не меньше показанного." }
+        if model.inCloud.contains(item.id) { text += "\nЧасть файлов хранится только в iCloud и места на этом Mac не занимает." }
+        return text
     }
 
     private func subtitle(for item: FoundItem) -> String {
@@ -343,7 +361,7 @@ private struct ActionBar: View {
     var body: some View {
         @Bindable var model = model
         // Counted the way the confirmation lists them: a checked folder is one object, whatever is nested in it.
-        let count = model.board.selection.count
+        let count = model.board.selectionCount
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(count == 0 ? "Ничего не отмечено" : "Отмечено: \(Texts.objects(count)) · \(Texts.size(model.board.selectionSize))")

@@ -6,12 +6,14 @@ import UprootCore
 //
 //   uproot-scan Terrain "Terrain FX" --vendor "Waves Crate" [--exclude word] [--inside-bundles] [--all]
 //   uproot-scan --files invoice
+//   uproot-scan Terrain --timings      also prints how long each part of the scan took
 
 var products: [String] = []
 var vendors: [String] = []
 var excludes: [String] = []
 var options = ScanOptions()
 var showLow = false
+var showTimings = false
 var target = SearchTarget.program
 
 var arguments = Array(CommandLine.arguments.dropFirst())
@@ -23,9 +25,10 @@ while !arguments.isEmpty {
     case "--inside-bundles": options.searchInsideBundles = true
     case "--external": options.includeExternalVolumes = true
     case "--all": showLow = true
+    case "--timings": showTimings = true
     case "--files": target = .files
     case "--help", "-h":
-        print("usage: uproot-scan <name>... [--vendor <company>]... [--exclude <text>]... [--files] [--inside-bundles] [--external] [--all]")
+        print("usage: uproot-scan <name>... [--vendor <company>]... [--exclude <text>]... [--files] [--inside-bundles] [--external] [--all] [--timings]")
         exit(0)
     default: products.append(argument)
     }
@@ -89,4 +92,16 @@ if !result.identifiers.isEmpty {
 if result.unreadableCount > 0 {
     let sample = result.unreadableSample.prefix(3).map(escaped).joined(separator: ", ")
     print("could not read \(result.unreadableCount) folders, e.g. \(sample)")
+}
+if result.reachedHitLimit {
+    print("stopped after \(ScanResult.hitLimit) matches; narrow the search to see the rest")
+}
+if !result.unresponsiveVolumes.isEmpty {
+    print("left out volumes that did not answer: \(result.unresponsiveVolumes.map(escaped).joined(separator: ", "))")
+}
+if showTimings {
+    // "sources" runs alongside the walk; the rest follow one another.
+    for timing in result.timings {
+        print("  \(timing.step.rawValue.padding(toLength: 12, withPad: " ", startingAt: 0)) \(String(format: "%8.3f", timing.seconds)) s")
+    }
 }

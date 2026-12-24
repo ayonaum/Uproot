@@ -16,3 +16,5 @@ VULNERABILITY_AUDIT_PLAN.md
 FIX_REPORT.md
 SECURITY_REPORT.md
 security-audit/.gitignore
+.dist/
+.github/

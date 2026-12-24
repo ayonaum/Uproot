@@ -28,7 +28,8 @@ Doing this by hand means several searches, reading paths, deciding which `terrai
 - **Conservative preselection.** Only items Uproot is confident about are checked. Everything doubtful stays unchecked and is explained. Standard macOS folders and the data of built-in apps are never offered, however the search is worded; a folder directly in `/Library` or `~/Library` is checked only when an installer receipt or the program's bundle identifier confirms it, and what is found only by an identifier that does not name the program (`com.microsoft.VSCode` for “Visual Studio Code”) is shown unchecked.
 - **One password prompt.** Whatever needs administrator rights is collected into a single script and run once.
 - **Trash by default.** Items go to the Trash, or can be deleted permanently if you choose. Every launch starts with the Trash.
-- **Verification after removal.** Uproot scans again and tells you what is still there.
+- **Verification after removal.** Uproot looks again at the folders it removed things from, in a fraction of the time of a full scan, and tells you what is still there; one click searches the whole disk again.
+- **Fast repeated searches.** Within one session Uproot remembers the folders it has read and reads again only those that changed, so a second search takes a fraction of the time of the first.
 - **Removal journal.** Every operation is recorded, and trashed items can be put back from the journal — except those moved with administrator rights, which have to be restored from the Trash by hand. Before putting an item back, Uproot checks that the Trash still holds the very file it put there and that the old place is not a protected folder.
 - **No network access.** The app does not connect anywhere; everything happens on your Mac.
 
@@ -83,7 +84,7 @@ Under **Options** («Параметры») you can:
 
 - exclude paths containing certain words;
 - search inside other apps' and plug-ins' bundles (`.app`, `.vst3`, and similar) — slower, and most matches will turn out to be parts of other programs;
-- scan external volumes, not just the startup disk.
+- scan external volumes, not just the startup disk. Network volumes are never scanned, and a volume that does not answer within two seconds is skipped with a note.
 
 ## How to read the results
 
@@ -131,7 +132,7 @@ flowchart LR
 5. **Add what hangs off the found items.** Launch jobs, command-line links, mounted images, processes, CrossOver/Wine programs, and FL Studio database entries.
 6. **Score and group.** A verdict depends on two things: how well the name matches, and where the item sits. A strong match in an install location is trusted. The same match deep inside another program's files is shown but left unchecked. Nothing among your personal documents is ever preselected.
 7. **Remove.** Everything the current user may do is done directly. The rest is collected into one shell script and run with administrator rights, so there is a single password prompt. Processes are stopped first, then volumes are ejected, files are trashed or deleted, and receipts are forgotten. Launch daemons are unloaded with `launchctl bootout` once their plist is gone, and a launch agent whose plist stays is loaded again; after an Audio Unit is removed, `AudioComponentRegistrar` is restarted. Root works only inside the folder Uproot checked and refuses if that folder was replaced while the password prompt was open; nothing it moves to the Trash changes owner. The password prompt is shown by `osascript`, with Uproot's text.
-8. **Verify.** Uproot scans again and reports what remains. If something reappears, the program or plug-in is probably still running — for example, loaded in a DAW. Close it and repeat.
+8. **Verify.** Uproot looks again where it removed things — the folders that held them, identifiers, receipts, launch jobs, and processes — and reports what remains; **Search again** («Искать ещё раз») walks the whole disk. If something reappears, the program or plug-in is probably still running — for example, loaded in a DAW. Close it and repeat.
 
 The matching rules live in [`RelevanceScorer.swift`](Packages/UprootCore/Sources/UprootCore/Classify/RelevanceScorer.swift), and the standard macOS folder layout is described in [`Placement.swift`](Packages/UprootCore/Sources/UprootCore/Classify/Placement.swift).
 
@@ -160,8 +161,10 @@ swift run -c release uproot-scan --files invoice
 
 ```text
 usage: uproot-scan <name>... [--vendor <company>]... [--exclude <text>]...
-                   [--files] [--inside-bundles] [--external] [--all]
+                   [--files] [--inside-bundles] [--external] [--all] [--timings]
 ```
+
+`--timings` also prints how long each part of the scan took.
 
 The app itself also accepts launch arguments:
 
@@ -224,6 +227,11 @@ Tools/                      build, disk image, icon, test disk
 - Login items added through **System Settings → General → Login Items** are not shown: macOS does not expose them without root.
 - Short names (up to four letters) are matched as whole words only, so “SEB” does not find “Sebastian”. Digits and hyphens inside such a name are treated as part of it: “Pro-Q” finds “FabFilter Pro-Q 3”, and “C1” finds “C1 comp”.
 - A generic word instead of a name (“Helper”, “Agent”, “Preferences”) will match files from many programs, and some of them will be checked. Read the list before removing, and add the vendor to the search.
+- A search stops after 20,000 matches and says so: narrow the name to see the rest. In a list of more than 5,000 items, sizes are measured only for the rows on screen and the checked ones.
+- Sizes show the space taken on this Mac: “≥” marks an item that could not be read in full, and «в iCloud» (in iCloud) one whose files are kept only in iCloud.
+- Network volumes are not scanned.
+- The memory of folders that speeds up repeated searches takes about 100 MB for a whole disk (at most 200 MB) and is cleared when macOS runs short of memory.
+- The journal is kept as one file per removal. On first launch the old `history.json` is moved into this form and kept as `history.json.migrated`; earlier builds of Uproot do not see removals recorded by this one.
 - The interface is currently Russian-only.
 
 ## FAQ
